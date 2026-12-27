@@ -49,8 +49,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Backend setup failed' }
           $app = Start-Process "$env:RUNNER_TEMP\Pallas Test\Pallas-Bot.exe" -ArgumentList '--smoke-test --no-tray' -PassThru
           if (!$app.WaitForExit(90000) -or $app.ExitCode -ne 0) {
-            Get-ChildItem "$env:APPDATA\Pallas*\logs\*.log" | ForEach-Object {
-              Get-Content $_ | Select-String 'Error:|Exception:|exited code=|smoke test timeout|失败|WinError|已在运行|ERROR|无法' | Select-Object -Last 12
+            Get-ChildItem "$env:APPDATA\Pallas*\logs\*.log","$env:LOCALAPPDATA\PallasBot\backend\data\pallas_unified\logs\*.log" | ForEach-Object {
+              Get-Content $_ | Where-Object { $_ -notmatch '密钥|token|secret|password|api.key' } | Select-String 'Error:|Exception:|exited code=|smoke test timeout|失败|WinError|已在运行|ERROR|无法|Traceback|WARNING|ExceptionGroup|退出|critical|启动完成|未配置' | Select-Object -Last 45
             }
             throw 'Console smoke test failed'
           }
