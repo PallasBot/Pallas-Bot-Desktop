@@ -133,11 +133,16 @@ function buildStatus(extra = {}) {
 }
 
 function setupBackendManager() {
+  const env = { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
+  // The daemon starts its own workers by invoking uv by name.
+  if (path.isAbsolute(config.backendCommand) && /^uv(?:\.exe)?$/i.test(path.basename(config.backendCommand))) {
+    env.PATH = [path.dirname(config.backendCommand), process.env.PATH].filter(Boolean).join(path.delimiter);
+  }
   backend = createBackendManager({
     command: config.backendCommand,
     args: config.backendArgs,
     cwd: config.backendCwd,
-    env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+    env,
     logFile: path.join(logDir, "backend.log"),
     onStatus: () => {
       trayMenuDirty = true;

@@ -50,7 +50,7 @@ jobs:
           $app = Start-Process "$env:RUNNER_TEMP\Pallas Test\Pallas-Bot.exe" -ArgumentList '--smoke-test --no-tray' -PassThru
           if (!$app.WaitForExit(90000) -or $app.ExitCode -ne 0) {
             Get-ChildItem "$env:APPDATA\Pallas*\logs\*.log" | ForEach-Object {
-              Get-Content $_ | Select-String 'Error:|Exception:|exited code=|smoke test timeout' | Select-Object -Last 12
+              Get-Content $_ | Select-String 'Error:|Exception:|exited code=|smoke test timeout|失败|WinError|已在运行|ERROR|无法' | Select-Object -Last 12
             }
             throw 'Console smoke test failed'
           }
