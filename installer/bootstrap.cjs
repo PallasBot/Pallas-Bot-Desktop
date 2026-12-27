@@ -681,6 +681,23 @@ function installFailure(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
+async function prepareWindowsSecrets(root, run, log) {
+  const source = path.join(root, "pallas", "core", "foundation", "secret_file.py");
+  if (!fs.existsSync(source)) return;
+  // Only adapt the exact v4.8.0 implementation, before publishing a fresh install.
+  if (await sha256File(source) !== "dfc69e8a43ceb1c047e1fd4d3573cd403d229ffeabf009e802264e5385d99ee3") return;
+  const { output } = await run("whoami.exe", ["/user", "/fo", "csv", "/nh"]);
+  const sid = output.match(/S-1-\d+(?:-\d+)+/)?.[0];
+  if (!sid) throw new Error("无法确认 Windows 用户，已停止准备后端");
+  await run("icacls.exe", [root, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`]);
+  const code = fs.readFileSync(source, "utf8");
+  fs.writeFileSync(source, code.replace("            os.fchmod(fd, 0o600)",
+    `            # Modified by Pallas-Bot Desktop: Windows inherits the private install directory ACL.
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)`));
+  log("已限制后端目录仅当前 Windows 用户访问，并适配 v4.8.0 密钥文件写入。");
+}
+
 async function runInstall(options = {}) {
   const {
     platform = process.platform,
@@ -757,6 +774,7 @@ async function runInstall(options = {}) {
             "请发布包含该能力的版本，或用 PALLAS_BOT_VERSION 指定已包含的版本",
         );
       }
+      if (platform === "win32") await prepareWindowsSecrets(root, run, log);
       findEmptyDirSafe(layout.backendDir);
       fs.renameSync(root, layout.backendDir);
       log(`已解压部署包到：${layout.backendDir}`);
