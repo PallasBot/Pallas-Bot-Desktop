@@ -683,7 +683,7 @@ async function onReady() {
   app.setName(APP_NAME);
   const userDataDir = app.getPath("userData");
   config = resolveConfig({
-    argv: process.argv.slice(2),
+    argv: process.argv.slice(app.isPackaged ? 1 : 2),
     env: process.env,
     userDataDir,
   });
