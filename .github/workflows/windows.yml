@@ -41,8 +41,23 @@ jobs:
           $dir = "$env:RUNNER_TEMP\Pallas Test"
           $install = Start-Process ".\$setup" -ArgumentList "/S /D=$dir" -Wait -PassThru
           if ($install.ExitCode -ne 0 -or !(Test-Path "$dir\resources\desktop-installed") -or !(Test-Path "$dir\Pallas-Bot.exe")) { throw 'Install failed' }
+      - name: Prepare SQLite backend and open the installed console
+        env:
+          PALLAS_BOT_VERSION: v4.8.0
+        run: |
+          node -e "require('./installer/bootstrap.cjs').runInstall({log:console.log}).catch(e=>{console.error(e);process.exitCode=1})"
+          if ($LASTEXITCODE) { throw 'Backend setup failed' }
+          $app = Start-Process "$env:RUNNER_TEMP\Pallas Test\Pallas-Bot.exe" -ArgumentList '--smoke-test --no-tray' -PassThru
+          if (!$app.WaitForExit(90000) -or $app.ExitCode -ne 0) {
+            Get-ChildItem "$env:APPDATA\Pallas*\logs\*.log" | ForEach-Object { Get-Content $_ -Tail 30 }
+            throw 'Console smoke test failed'
+          }
+      - name: Verify uninstall preserves backend configuration
+        run: |
+          $dir = "$env:RUNNER_TEMP\Pallas Test"
           $uninstall = Start-Process "$dir\Uninstall Pallas-Bot.exe" -ArgumentList '/S' -Wait -PassThru
           if ($uninstall.ExitCode -ne 0 -or (Test-Path "$dir\Pallas-Bot.exe")) { throw 'Uninstall failed' }
+          if (!(Test-Path "$env:LOCALAPPDATA\PallasBot\backend\config\pallas.toml")) { throw 'Missing backend configuration' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
