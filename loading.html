@@ -7,15 +7,15 @@
     <style>
       :root {
         color-scheme: light dark;
-        --bg: #f6f7f9;
+        --bg: #fcfcfc;
         --card: #ffffff;
         --subtle: #f6f7f9;
         --text: #172033;
         --muted: #555e70;
         --line: #dce0e7;
-        --edge: #aeb7c7;
-        --primary: #25364f;
-        --primary-hover: #344965;
+        --edge: #858891;
+        --primary: #19191c;
+        --primary-hover: #35353b;
         --on-primary: #ffffff;
         --focus: #315f9c;
         --notice: #315f9c;
@@ -31,8 +31,8 @@
           --muted: #aeb8c8;
           --line: #333b49;
           --edge: #667183;
-          --primary: #dce5f5;
-          --primary-hover: #c7d7f0;
+          --primary: #fafafa;
+          --primary-hover: #dedee3;
           --on-primary: #172237;
           --focus: #9bbcf3;
           --notice: #a5c4f2;
@@ -52,22 +52,23 @@
         color: var(--text);
         font: 14px/1.55 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
       }
-      .workspace { width: min(600px, 100%); min-width: 0; }
+      .workspace { width: min(620px, 100%); min-width: 0; }
       .brand {
         display: flex;
         align-items: center;
         gap: 10px;
-        margin-block-end: 12px;
+        margin-block-end: 18px;
       }
-      .brand img { width: 36px; height: 36px; border-radius: 8px; }
+      .brand img { width: 42px; height: 42px; border-radius: 12px; }
       .brand strong, .brand span { display: block; }
-      .brand strong { line-height: 1.2; }
+      .brand strong { line-height: 1.3; font-size: 16px; }
       .brand span { color: var(--muted); font-size: 12px; }
       .panel {
         border: 1px solid var(--line);
         border-radius: 12px;
         background: var(--card);
         padding: 24px;
+        box-shadow: 0 2px 6px #00000007, 0 8px 20px -4px #0000000b;
       }
       .status-head { display: flex; align-items: flex-start; gap: 12px; }
       .status-icon {
@@ -127,9 +128,15 @@
         font: inherit;
         cursor: pointer;
       }
-      button:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--subtle); }
+      @media (hover: hover) {
+        button:hover:not(:disabled):not([aria-disabled="true"]), .db-option:hover { background: var(--subtle); }
+        button.primary:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--primary-hover); border-color: var(--primary-hover); }
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        button, .db-option { transition: background-color 150ms, border-color 150ms, scale 150ms ease-out; }
+        button:active:not(:disabled):not([aria-disabled="true"]) { scale: .96; }
+      }
       button.primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); font-weight: 600; }
-      button.primary:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--primary-hover); border-color: var(--primary-hover); }
       button:disabled, button[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
       button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
       .utility {
@@ -142,7 +149,7 @@
       }
       .utility button { font-size: 13px; min-height: 36px; border-color: transparent; color: var(--muted); }
       #quit { margin-inline-start: auto; }
-      #meta { color: var(--muted); font-size: 12px; margin: 10px 1px 0; }
+      #meta { color: var(--muted); font-size: 12px; margin-inline-start: auto; }
       [hidden] { display: none !important; }
       #setup-form { margin: 18px 0 0; }
       #setup-form fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
@@ -150,13 +157,13 @@
       #setup-form label { font-size: 13px; }
       .db-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
       .db-option {
-        display: flex; align-items: flex-start; gap: 10px; padding: 8px 10px;
-        border: 1px solid var(--line); border-radius: 7px; cursor: pointer;
+        display: flex; align-items: flex-start; gap: 8px; padding: 12px;
+        border: 1px solid var(--line); border-radius: 9px; cursor: pointer;
       }
-      .db-option:hover { background: var(--subtle); }
-      .db-option:has(:checked) { border-color: var(--focus); background: var(--subtle); }
+      .db-option:has(:checked) { border-color: var(--primary); background: var(--subtle); }
       .db-option:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
-      .db-option input { flex: none; margin: 4px 0 0; accent-color: var(--focus); }
+      .db-option input { flex: none; margin: 4px 0 0; accent-color: var(--primary); }
+      .db-option small { font-size: 12px; margin-top: 3px; }
       .db-option strong, .db-option small { display: block; }
       .db-option small, #setup-note { color: var(--muted); }
       .db-fields label { display: grid; gap: 5px; }
@@ -167,7 +174,9 @@
       .db-fields input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
       .db-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px; margin-block: 12px; }
       .span-columns { grid-column: 1 / -1; }
-      #setup-form:not([hidden]) + #connection-actions { margin-top: 12px; }
+      #setup-form:not([hidden]) + #connection-actions { margin-top: 20px; }
+      #setup-submit { padding-inline: 20px; }
+      .panel:has(#setup-form:not([hidden]))[data-state="offline"] .status-icon { display: none; }
       #setup-note { font-size: 12px; margin-top: 8px; }
       #setup-steps {
         list-style: none; display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 10px 12px;
@@ -195,6 +204,7 @@
       <header class="brand">
         <img src="assets/icon.png" alt="" width="36" height="36" />
         <div><strong>Pallas-Bot</strong><span>桌面控制台</span></div>
+        <p id="meta"></p>
       </header>
       <main class="panel" data-state="wait">
         <div class="status-head" tabindex="-1" role="status" aria-live="polite" aria-atomic="true">
@@ -226,13 +236,13 @@
             <legend>选择数据库</legend>
             <div class="db-options">
               <label class="db-option"><input type="radio" name="engine" value="sqlite" checked />
-                <span><strong>本机 SQLite</strong><small>单机推荐，无需另装数据库服务。</small></span>
+                <span><strong>SQLite</strong><small>单机推荐，免安装</small></span>
               </label>
               <label class="db-option"><input type="radio" name="engine" value="postgresql" />
-                <span><strong>已有 PostgreSQL</strong><small>连接正在运行的 PostgreSQL 服务。</small></span>
+                <span><strong>PostgreSQL</strong><small>连接已有服务</small></span>
               </label>
               <label class="db-option"><input type="radio" name="engine" value="mongodb" />
-                <span><strong>已有 MongoDB</strong><small>连接正在运行的 MongoDB 服务。</small></span>
+                <span><strong>MongoDB</strong><small>沿用已有服务</small></span>
               </label>
             </div>
             <div class="db-fields" id="db-fields" hidden>
@@ -249,7 +259,7 @@
           <button type="button" class="primary" id="retry">重新检查</button>
           <button type="button" id="select-dir">选择已有后端目录</button>
         </div>
-        <p id="setup-note" hidden>这一步会联网下载 Bot 和运行依赖，不会安装额外的数据库服务。</p>
+        <p id="setup-note" hidden>首次启动需联网下载牛牛和运行依赖，可能需要几分钟。完成后将自动打开控制台。</p>
         <div class="utility" aria-label="辅助操作">
           <button type="button" id="restart-backend" disabled>重启托管后端</button>
           <button type="button" id="open-logs">打开日志</button>
@@ -257,7 +267,6 @@
         </div>
         <p id="utility-message" role="alert" hidden></p>
       </main>
-      <p id="meta"></p>
     </div>
     <script>
       const host = window.pallasDesktopHost;
@@ -358,7 +367,7 @@
         setText(modeEl, !status ? "—" : backend.managed
           ? (backend.running ? "桌面应用托管 · 运行中" : "桌面应用托管 · 未运行")
           : "后端由外部启动");
-        setText(metaEl, [status?.appVersion ? `桌面壳 ${status.appVersion}` : "", status?.electronVersion ? `Electron ${status.electronVersion}` : ""].filter(Boolean).join(" · "));
+        setText(metaEl, status?.appVersion ? `v${status.appVersion}` : "");
         restartBtn.hidden = setupVisible && !backend.managed;
         restartBtn.disabled = !host || !backend.managed;
         restartBtn.title = backend.managed ? "" : "外部启动的后端请在原终端重启";
@@ -378,10 +387,10 @@
           setState("wait", "正在准备本地后端", setup.stage || "请稍候。准备完成后会自动启动。");
         } else if (setupVisible) {
           const failed = setup.phase === "error" || Boolean(actionError);
-          setState(failed ? "error" : "offline", failed ? "首次设置未完成" : "设置本地后端",
+          setState(failed ? "error" : "offline", failed ? "首次设置未完成" : "在这台电脑上启动牛牛",
             actionError || (failed ? setup.error || "请打开日志查看详情，修复后再重试。" :
               setup.reuseConfig ? "将保留已有数据库配置，只补齐运行环境。首次准备可能需要几分钟。" :
-                "新装 Bot 请选择数据库；已有安装可直接选目录，不必重新下载。"));
+                "第一次使用？保留默认选项即可。已经装过牛牛也可以直接选择后端目录。"));
         } else if (busy) {
           setState("wait", busy, "操作完成后会继续检查连接。");
         } else if (actionError) {
