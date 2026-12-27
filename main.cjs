@@ -137,6 +137,7 @@ function setupBackendManager() {
     command: config.backendCommand,
     args: config.backendArgs,
     cwd: config.backendCwd,
+    env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
     logFile: path.join(logDir, "backend.log"),
     onStatus: () => {
       trayMenuDirty = true;
@@ -718,7 +719,7 @@ async function onReady() {
         backend?.stop();
         app.exit(2);
       }
-    }, 20000);
+    }, 75000);
   }
 }
 
