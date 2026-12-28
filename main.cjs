@@ -205,12 +205,22 @@ function isLocalConsoleUrl() {
   }
 }
 
+function terminateOrphanDaemonOnWindows(backendDir) {
+  if (process.platform !== "win32" || !backendDir) return Promise.resolve();
+  const escaped = String(path.resolve(backendDir)).replace(/'/g, "''");
+  const ps = `$d='${escaped}'; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($d, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -match 'pallas(?:\\.exe)?\"?\\s+daemon\\b' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+  return new Promise((resolve) => {
+    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { windowsHide: true, timeout: 4000 }, () => resolve());
+  });
+}
+
 async function stopConfiguredLocalBackend() {
   if (backend?.isRunning()) {
     return backend.stopAndWait(3000, 1500);
   }
   if (!config?.backendCwd || !isLocalConsoleUrl()) return true;
   if (!consoleReady && !hasLocalBackendPidFiles()) return true;
+  await terminateOrphanDaemonOnWindows(config.backendCwd);
   const cmd = config.backendCommand || (installLayout?.uvDir ? findUvBinary(installLayout.uvDir) : "") || "uv";
   const env = { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
   if (path.isAbsolute(cmd) && /^uv(?:\.exe)?$/i.test(path.basename(cmd))) {
@@ -263,6 +273,7 @@ function buildStatus(extra = {}) {
     componentUpdate,
     hasBackendLogs: Boolean(backendLogsDir()),
     canResetToSetup: Boolean(installLayout && !setupTask && !setup),
+    shuttingDown: Boolean(shutdownInProgress),
     ...(setup ? { setup } : {}),
     ...extra,
   };
@@ -624,6 +635,9 @@ function createWindow() {
 
   mainWindow.webContents.on("did-finish-load", () => {
     const url = mainWindow?.webContents.getURL() ?? "";
+    if (shutdownInProgress && url === LOADING_URL) {
+      sendStatus();
+    }
     if (config?.smokeTest && url.startsWith(config.consoleUrl.replace(/\/$/, ""))) {
       log(`smoke test loaded ${url}`);
       setTimeout(() => {
@@ -1608,6 +1622,10 @@ if (!hasLock) {
     event.preventDefault();
     if (shutdownInProgress) return;
     shutdownInProgress = true;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isVisible()) mainWindow.show();
+      void showLoadingPage({ force: false }).finally(() => sendStatus());
+    }
     void stopConfiguredLocalBackend().finally(() => {
       shutdownComplete = true;
       app.quit();

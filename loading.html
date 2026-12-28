@@ -569,6 +569,63 @@
         font-weight: 500;
       }
 
+      /* Graceful shutdown overlay */
+      .shutdown-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 999;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+        background: color-mix(in srgb, var(--bg) 88%, transparent);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        animation: fade-in 220ms ease-out both;
+      }
+      .shutdown-card {
+        width: min(380px, 100%);
+        padding: 28px 26px 24px;
+        border-radius: 16px;
+        border: 1px solid var(--line);
+        background: var(--card);
+        box-shadow: var(--shadow-md);
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+        animation: pop-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      .shutdown-avatar {
+        position: relative;
+        width: 64px;
+        height: 64px;
+        display: grid;
+        place-items: center;
+      }
+      .shutdown-avatar img {
+        width: 48px;
+        height: 48px;
+        border-radius: 13px;
+        border: 1px solid var(--line);
+      }
+      .shutdown-ring {
+        position: absolute;
+        inset: 0;
+        border-radius: 50%;
+        border: 2px solid var(--line);
+        border-top-color: var(--notice);
+        animation: spin 1s linear infinite;
+      }
+      .shutdown-card h2 { font-size: 16px; font-weight: 700; }
+      .shutdown-card p { font-size: 12.5px; color: var(--muted); }
+      .shutdown-card .progress-track { width: 100%; margin-top: 4px; height: 6px; }
+      @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+      @keyframes pop-in { from { opacity: 0; transform: translateY(8px) scale(0.97); } to { opacity: 1; transform: none; } }
+      @media (prefers-reduced-motion: reduce) {
+        .shutdown-overlay, .shutdown-card, .shutdown-ring { animation: none; }
+      }
+
       @media (max-width: 760px) {
         .shell { grid-template-columns: minmax(0, 1fr); }
         .sidebar { border-right: 0; border-bottom: 1px solid var(--line); padding: 14px 16px; gap: 10px; }
@@ -583,6 +640,18 @@
     </style>
   </head>
   <body>
+    <div class="shutdown-overlay" id="shutdown-overlay" role="status" aria-live="assertive" hidden>
+      <div class="shutdown-card">
+        <div class="shutdown-avatar">
+          <div class="shutdown-ring" aria-hidden="true"></div>
+          <img src="assets/icon.png" alt="" width="48" height="48" />
+        </div>
+        <h2>正在安全关闭 Pallas-Bot</h2>
+        <p>正在停止后端与后台任务，请稍候，完成后将自动退出…</p>
+        <div class="progress-track indeterminate"><div class="progress-bar"></div></div>
+      </div>
+    </div>
+
     <div class="shell" id="shell" data-state="wait">
       <aside class="sidebar" aria-label="桌面导航">
         <div class="brand">
@@ -900,6 +969,7 @@
 
     <script>
       const host = window.pallasDesktopHost;
+      const shutdownOverlay = document.getElementById("shutdown-overlay");
       const shell = document.getElementById("shell");
       const titleEl = document.getElementById("state-title");
       const statusEl = document.getElementById("status");
@@ -1079,6 +1149,13 @@
 
       function render(status = latest) {
         if (status) latest = status;
+        if (status?.shuttingDown) {
+          shutdownOverlay.hidden = false;
+          setText(sideStatus, "正在退出");
+          sideStatus.dataset.kind = "wait";
+          return;
+        }
+        shutdownOverlay.hidden = true;
         const backend = status?.backend || {};
         const detail = status?.healthMessage || "";
         const setup = status?.setup;
