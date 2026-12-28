@@ -24,6 +24,7 @@ const {
 const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, pendingSyncDirs, resolveLayout, runInstall } = require("./installer/bootstrap.cjs");
 const { buildHealthUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
 const { createBackendManager } = require("./lib/backend.cjs");
+const { checkForDesktopUpdate } = require("./lib/updater.cjs");
 const {
   defaultBackendLaunch,
   detectBackendInstallation,
@@ -55,6 +56,7 @@ let setup = null;
 let setupTask = null;
 let setupAbortController = null;
 let selectedSetupDir = "";
+let availableUpdate = null;
 
 function setSetup(next) {
   setup = next;
@@ -424,11 +426,48 @@ function createWindow() {
   });
 }
 
+function setTraySetting(key, menuItem, apply) {
+  const next = Boolean(menuItem.checked);
+  let applied = false;
+  try {
+    if (apply) {
+      apply(next);
+      applied = true;
+    }
+    updateSettingsFile(config.settingsPath, { [key]: next });
+    config[key] = next;
+  } catch (error) {
+    log(`save ${key} failed: ${error?.message || error}`);
+    menuItem.checked = Boolean(config[key]);
+    if (applied) {
+      try {
+        apply(menuItem.checked);
+      } catch (rollbackError) {
+        log(`restore ${key} failed: ${rollbackError?.message || rollbackError}`);
+      }
+    }
+  }
+  updateTrayMenu();
+  sendStatus();
+}
+
 function updateTrayMenu() {
   if (!tray) return;
   const backendStatus = backend?.getStatus();
   const managed = Boolean(backendStatus?.managed);
+  const targetDir = config?.backendCwd || installLayout?.backendDir || "";
+  let backendDirExists = false;
+  try {
+    backendDirExists = fs.statSync(targetDir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch {
+    /* unavailable directory */
+  }
+  const update = availableUpdate;
   const contextMenu = Menu.buildFromTemplate([
+    ...(update?.hasUpdate ? [
+      { label: `发现新版本 ${update.tag}（前往下载）`, click: () => openExternalUrl(update.url) },
+      { type: "separator" },
+    ] : []),
     { label: "显示 Pallas-Bot", click: () => showMainWindow() },
     {
       label: "重新加载控制台",
@@ -456,11 +495,32 @@ function updateTrayMenu() {
     },
     { type: "separator" },
     {
+      label: "打开后端目录",
+      enabled: backendDirExists,
+      click: () => { void shell.openPath(targetDir); },
+    },
+    {
       label: "打开日志目录",
       click: () => {
         fs.mkdirSync(logDir, { recursive: true });
         void shell.openPath(logDir);
       },
+    },
+    { type: "separator" },
+    {
+      label: "关闭窗口时最小化到托盘",
+      type: "checkbox",
+      checked: Boolean(config?.closeToTray),
+      click: (menuItem) => setTraySetting("closeToTray", menuItem),
+    },
+    {
+      label: "开机自启",
+      type: "checkbox",
+      checked: Boolean(config?.autoLaunch),
+      enabled: process.platform === "win32" || process.platform === "darwin",
+      click: (menuItem) => setTraySetting("autoLaunch", menuItem, (openAtLogin) => {
+        app.setLoginItemSettings({ openAtLogin });
+      }),
     },
     { type: "separator" },
     {
@@ -898,6 +958,13 @@ async function onReady() {
         }
       }
     }, 75000);
+  } else {
+    void checkForDesktopUpdate({ currentVersion: app.getVersion() }).then((update) => {
+      if (!update.hasUpdate) return;
+      availableUpdate = update;
+      log(`desktop update available: ${update.tag}`);
+      updateTrayMenu();
+    });
   }
 }
 

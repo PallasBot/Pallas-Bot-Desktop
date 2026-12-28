@@ -99,3 +99,20 @@ test("persists selected backend directory without dropping other settings", () =
   assert.equal(saved.consoleUrl, "http://x/pallas/");
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("persists both tray settings and restores them on startup", (t) => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pallas-desktop-settings-"));
+  t.after(() => fs.rmSync(userDataDir, { recursive: true, force: true }));
+  const settingsPath = path.join(userDataDir, "settings.json");
+  updateSettingsFile(settingsPath, { backendCwd: userDataDir });
+  updateSettingsFile(settingsPath, { closeToTray: false });
+  updateSettingsFile(settingsPath, { autoLaunch: true });
+
+  const config = resolveConfig({ argv: [], env: {}, userDataDir });
+  assert.equal(config.closeToTray, false);
+  assert.equal(config.autoLaunch, true);
+  assert.equal(config.backendCwd, userDataDir);
+
+  updateSettingsFile(settingsPath, { autoLaunch: false });
+  assert.equal(resolveConfig({ argv: [], env: {}, userDataDir }).autoLaunch, false);
+});

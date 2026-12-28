@@ -26,10 +26,10 @@
 ## 🚀 第一次启动
 
 1. 双击安装版，选好桌面应用的安装位置，安装完成后打开 Pallas-Bot。
-2. 保留默认的 **SQLite**，点击「准备并启动」。第一次需要联网访问 GitHub 和 Python 软件源，可能需要几分钟。
-3. 等控制台自动打开。第一次登录用启动日志里的初始密钥，也可以按 `Win + R` 打开 `%LOCALAPPDATA%\PallasBot\backend\data\pallas_console\default_login_password.txt` 查看。修改密钥后这个文件会移除。
-4. 在 `%LOCALAPPDATA%\PallasBot\backend\config\pallas.toml` 的 `[bootstrap]` 下，将 `superusers = []` 改为自己的管理员 QQ 号，例如 `superusers = ["123456789"]`，保存并重启后端。
-5. 按[连接 QQ](https://PallasBot.github.io/Pallas-Bot-Docs/guide/connect-qq) 配置 OneBot V11 协议端。连上后给牛牛发一句 `牛牛帮助`。
+2. 保留默认的 **SQLite**，可选填管理员 QQ，多个号码用逗号分隔。展开「网络与高级选项」可配置镜像、代理，也可更改后端安装目录或控制台端口。
+3. 点击「准备并启动」。首次准备需要联网访问 GitHub 和 Python 软件源，界面会显示进度，可随时点击「取消准备」，稍后重试。
+4. 等控制台自动打开。第一次登录用启动日志里的初始密钥，也可以从托盘「打开后端目录」，查看其中的 `data\pallas_console\default_login_password.txt`。修改密钥后这个文件会移除。
+5. 配置 OneBot V11 协议端后，给牛牛发一句 `牛牛帮助`。详见[连接 QQ](https://PallasBot.github.io/Pallas-Bot-Docs/guide/connect-qq)。
 
 <details>
 <summary>看看首次启动界面</summary>
@@ -42,11 +42,13 @@
 
 Bot v4.8.0 的密钥写入代码调用了 Windows 不支持的 `os.fchmod`。桌面版仅在新解压的文件内容与该版本一致时，先将后端目录的访问权限限制为当前 Windows 用户，再让密钥文件继承该权限。已有安装不会被修改。
 
+右键托盘图标可切换「开机自启」和「关闭窗口时最小化到托盘」，也可打开后端目录。启动时发现新版，托盘菜单会显示下载入口，点击可在浏览器打开发布页。
+
 ## 🛠️ 遇到问题了？
 
 - **下载中断**：点击「打开日志」，查看 `install.log` 中失败的步骤。修复网络或权限问题后点击「重试准备」。
-- **控制台打不开**：检查本机 `8088` 端口是否被占用。默认地址为 `http://127.0.0.1:8088/pallas/`，自定义地址见[连接设置](DEVELOPMENT.md)。
-- **想备份或卸载**：后端放在 `%LOCALAPPDATA%\PallasBot\backend`，与桌面应用分开存放。卸载桌面版会保留后端、配置和数据。备份前请停止牛牛，保存完整的 `config` 和 `data` 目录；外部数据库需要单独备份。
+- **控制台打不开**：默认地址为 `http://127.0.0.1:8088/pallas/`。首次准备时如果提示端口被占用，可在「网络与高级选项」更换端口。其他连接设置见[开发说明](DEVELOPMENT.md)。
+- **想备份或卸载**：后端默认放在 `%LOCALAPPDATA%\PallasBot\backend`。卸载桌面版会保留后端、配置和数据。备份前请停止牛牛，保存完整的 `config` 和 `data` 目录。外部数据库需要单独备份。
 - **反馈问题**：请附上 Windows 版本、桌面版版本、失败步骤和相关日志。先删去登录密钥、数据库密码和账号等隐私信息。
 
 ## 🧩 参与开发

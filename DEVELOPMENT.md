@@ -15,7 +15,7 @@ npm start -- --url=http://127.0.0.1:8088/pallas/
 
 ## 托管后端
 
-壳只管理自己启动的子进程；如果启动时已有后端健康响应，会直接复用，不会重复启动或停止外部实例。建议把 `pallas daemon` 作为托管命令（它自己负责异常拉起）：
+壳只管理自己启动的子进程；如果启动时已有后端健康响应，会直接复用，不会重复启动或停止外部实例。Windows 下重启或退出时会清理托管后端的进程树。建议把 `pallas daemon` 作为托管命令（它自己负责异常拉起）：
 
 ```bash
 npm start -- \
@@ -63,6 +63,8 @@ npm start -- \
 
 加载页与托盘菜单都提供「选择后端安装目录…」，选择后会校验目录并写入 `settings.json`。
 
+托盘可打开已存在的后端目录，并将「关闭窗口时最小化到托盘」和「开机自启」保存到 `settings.json`。开机自启开关在 Windows 和 macOS 可用。启动时异步检查桌面版 GitHub Releases，测试版可收到测试版和正式版提醒，正式版仅收到正式版提醒。菜单里的更新入口用默认浏览器打开发布页，冒烟测试跳过检查。
+
 支持的参数 / 环境变量：
 
 | 参数 | 环境变量 | 说明 |
@@ -72,6 +74,7 @@ npm start -- \
 | `--backend-args` | `PALLAS_BACKEND_ARGS` | 命令参数，空格分隔或 JSON 数组 |
 | `--backend-cwd` | `PALLAS_BACKEND_CWD` | 命令工作目录 |
 | `--auto-start-backend` | `PALLAS_AUTO_START_BACKEND` | 后端不可达时自动启动托管命令 |
+| `--auto-launch` | `PALLAS_AUTO_LAUNCH` | 开机自启（Windows / macOS） |
 | `--close-to-tray` | `PALLAS_CLOSE_TO_TRAY` | 关闭窗口时最小化到托盘 |
 | `--no-tray` | `PALLAS_DESKTOP_NO_TRAY=1` | 禁用托盘（调试 / 无托盘环境） |
 | `--smoke-test` | `PALLAS_DESKTOP_SMOKE_TEST=1` | 启动后加载控制台并自动退出 |
@@ -97,6 +100,8 @@ NSIS 安装器只安装桌面应用。首次打开时，如果默认本机控制
 
 点击「准备并启动」后，应用才会联网从 GitHub 获取 Pallas-Bot 和 uv，执行 `uv sync --extra perf` 准备 Python 和依赖，随后启动本地后端。SQLite 需要所用的 Pallas-Bot Release 已包含单机 SQLite 支持。应用不会安装 PostgreSQL 或 MongoDB 服务，也不会替用户接入协议端。
 
-后端和运行工具位于 `%LOCALAPPDATA%\PallasBot`。首次准备会生成安装清单及缺失的 `backend/config/pallas.toml`（监听 `127.0.0.1:8088`），不会覆盖已有配置或数据。准备时会显示当前步骤。若失败，按该步骤的提示处理，也可从「打开日志」查看 `install.log`，修复后在应用内重试，无需重装。切换数据库类型会恢复各自未保存的连接字段，不会沿用另一个类型的密码。卸载桌面应用不会删除后端、配置或数据。
+后端默认位于 `%LOCALAPPDATA%\PallasBot\backend`。首启可选填管理员 QQ，写入新配置的 `[bootstrap].superusers`。默认折叠的「网络与高级选项」可设 PyPI / uv 镜像、HTTP / HTTPS 代理、GitHub 下载加速前缀、后端目录和控制台端口。安装清单及 `settings.json` 会记录后端位置，控制台默认监听 `127.0.0.1:8088`。向导会提示端口冲突，已有健康控制台则直接连接。
+
+准备时会显示下载进度和依赖安装摘要，可取消并重试。若失败，可从「打开日志」查看 `install.log`。向导分别保留各数据库类型未保存的连接字段。已有配置和数据会保留，卸载桌面应用也会保留后端目录。
 
 可用环境变量 `PALLAS_BOT_VERSION`、`PALLAS_BOT_SHA256`、`PALLAS_UV_VERSION` 固定下载版本或校验值，`UV_DEFAULT_INDEX` 指定 Python 包索引。
