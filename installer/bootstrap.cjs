@@ -1123,6 +1123,169 @@ if (require.main === module) {
     });
 }
 
+async function resolveWebuiRelease({
+  version = "",
+  apiBase = "https://api.github.com",
+  githubBase = "https://github.com",
+  fetchImpl = globalThis.fetch,
+  log = () => {},
+  signal,
+  network,
+} = {}) {
+  checkCancelled(signal);
+  const repo = "PallasBot/Pallas-Bot-WebUI";
+  const tag = normalizeTag(version);
+  let release = null;
+  try {
+    const url = tag
+      ? `${apiBase}/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`
+      : `${apiBase}/repos/${repo}/releases/latest`;
+    release = await fetchJson(url, { fetchImpl, headers: githubApiHeaders(network), signal });
+  } catch (error) {
+    checkCancelled(signal);
+    log(`读取 WebUI Release 元数据失败，将尝试直接下载：${error.message}`);
+  }
+  if (release) {
+    const assets = Array.isArray(release.assets) ? release.assets : [];
+    const asset = assets.find((item) => String(item.name || "") === "dist.zip")
+      || assets.find((item) => /\.zip$/i.test(String(item.name || "")));
+    if (!asset?.browser_download_url) throw new Error("WebUI Release 中缺少 dist.zip 资产");
+    return {
+      tag: String(release.tag_name || tag),
+      url: rewriteDownloadUrl(String(asset.browser_download_url), network?.githubMirror),
+      sha256: assetSha256(asset),
+    };
+  }
+  let resolvedTag = tag;
+  if (!resolvedTag) {
+    const latestUrl = rewriteDownloadUrl(`${githubBase}/${repo}/releases/latest`, network?.githubMirror);
+    const response = await fetchImpl(latestUrl, {
+      headers: { "User-Agent": USER_AGENT },
+      redirect: "follow",
+      signal: combineSignal(signal, 30000),
+    });
+    const isRedirect = response.status >= 300 && response.status < 400;
+    if (!response.ok && !isRedirect) throw new Error(`无法获取最新 WebUI Release：HTTP ${response.status}`);
+    const match = /\/releases\/tag\/([^/?#]+)/.exec(String(response.headers?.get?.("location") || response.url || ""));
+    if (!match) throw new Error("无法解析最新 WebUI 版本");
+    resolvedTag = decodeURIComponent(match[1]);
+  }
+  return {
+    tag: resolvedTag,
+    url: rewriteDownloadUrl(`${githubBase}/${repo}/releases/download/${encodeURIComponent(resolvedTag)}/dist.zip`, network?.githubMirror),
+    sha256: "",
+  };
+}
+
+const PRESERVED_BOT_ENTRIES = new Set(["data", "local", ".venv", ".git", ".uv-cache"]);
+
+function copyTreePreservingUserFiles(srcDir, destDir) {
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (PRESERVED_BOT_ENTRIES.has(entry.name) || entry.name === ".env" || entry.name.startsWith(".env.")) continue;
+    const src = path.join(srcDir, entry.name);
+    const dst = path.join(destDir, entry.name);
+    if (entry.name === "config" && entry.isDirectory()) {
+      fs.mkdirSync(dst, { recursive: true });
+      for (const cfg of fs.readdirSync(src, { withFileTypes: true })) {
+        if (cfg.name === "pallas.toml" || cfg.name === "pallas.webui.export.toml") continue;
+        fs.cpSync(path.join(src, cfg.name), path.join(dst, cfg.name), { recursive: true, force: true });
+      }
+      continue;
+    }
+    fs.cpSync(src, dst, { recursive: true, force: true });
+  }
+}
+
+async function updateLocalBot({
+  backendDir,
+  uvPath,
+  platform = process.platform,
+  network = {},
+  fetchImpl = globalThis.fetch,
+  log = () => {},
+  signal,
+  onProgress,
+  syncProject = syncProjectWithUv,
+  runProcess: execute = runProcess,
+} = {}) {
+  checkCancelled(signal);
+  if (!isPallasBotDir(backendDir)) throw new Error("当前目录不是有效的 Pallas-Bot 后端目录");
+  if (fs.existsSync(path.join(backendDir, ".git"))) {
+    throw new Error("当前后端目录为 Git 源码仓库，请使用 git pull 更新，避免覆盖本地开发代码");
+  }
+  const release = await resolvePallasRelease({ fetchImpl, log, signal, network });
+  const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const stagingDir = path.join(path.dirname(backendDir), `.bot-update-${token}`);
+  fs.mkdirSync(stagingDir, { recursive: true });
+  try {
+    const archivePath = path.join(stagingDir, `pallas-bot-${release.tag}.tar.gz`);
+    log(`正在下载 Pallas-Bot ${release.tag}：${release.url}`);
+    await downloadFile(release.url, archivePath, { fetchImpl, log, signal, onProgress });
+    await verifyDigest(archivePath, release.sha256, { log });
+    const extractDir = path.join(stagingDir, "extract");
+    await extractArchive(archivePath, extractDir, { platform, runProcess: (cmd, args) => execute(cmd, args, { signal }) });
+    const root = findPallasRoot(extractDir);
+    if (!root) throw new Error("更新包缺少 pyproject.toml 与 pallas/ 目录");
+    if (platform === "win32") await prepareWindowsSecrets(root, (cmd, args, opts) => execute(cmd, args, { ...opts, signal }), log);
+    copyTreePreservingUserFiles(root, backendDir);
+    log(`已更新 Pallas-Bot 代码到 ${release.tag}（保留配置与数据）`);
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+  if (uvPath) {
+    await syncProject(uvPath, backendDir, { log, runProcess: execute, network, signal, onProgress });
+  }
+  return { version: release.tag };
+}
+
+async function updateLocalWebui({
+  backendDir,
+  platform = process.platform,
+  network = {},
+  fetchImpl = globalThis.fetch,
+  log = () => {},
+  signal,
+  onProgress,
+  runProcess: execute = runProcess,
+} = {}) {
+  checkCancelled(signal);
+  if (!isPallasBotDir(backendDir)) throw new Error("当前目录不是有效的 Pallas-Bot 后端目录");
+  const release = await resolveWebuiRelease({ fetchImpl, log, signal, network });
+  const webuiRoot = path.join(backendDir, "data", "pb_webui");
+  const targetDir = path.join(webuiRoot, "public-react");
+  const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const stagingDir = path.join(webuiRoot, `.webui-update-${token}`);
+  fs.mkdirSync(stagingDir, { recursive: true });
+  try {
+    const archivePath = path.join(stagingDir, `webui-${release.tag}.zip`);
+    log(`正在下载控制台 WebUI ${release.tag}：${release.url}`);
+    await downloadFile(release.url, archivePath, { fetchImpl, log, signal, onProgress });
+    await verifyDigest(archivePath, release.sha256, { log });
+    const extractDir = path.join(stagingDir, "extract");
+    await extractArchive(archivePath, extractDir, { platform, runProcess: (cmd, args) => execute(cmd, args, { signal }) });
+    const indexPath = findFileByBasename(extractDir, "index.html", 2);
+    if (!indexPath) throw new Error("WebUI 更新包中未找到 index.html");
+    const sourceDir = path.dirname(indexPath);
+    const backupDir = path.join(webuiRoot, `.public-react-bak-${token}`);
+    const hadTarget = fs.existsSync(targetDir);
+    try {
+      if (hadTarget) fs.renameSync(targetDir, backupDir);
+      fs.renameSync(sourceDir, targetDir);
+      if (hadTarget) fs.rmSync(backupDir, { recursive: true, force: true });
+    } catch (err) {
+      if (hadTarget && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+        fs.renameSync(backupDir, targetDir);
+      }
+      throw err;
+    }
+    log(`已更新控制台 WebUI 到 ${release.tag}`);
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+  return { version: release.tag };
+}
+
 module.exports = {
   DEFAULT_BACKEND_ARGS,
   DEFAULT_CONSOLE_URL,
@@ -1155,10 +1318,13 @@ module.exports = {
   resolveLayout,
   resolvePallasRelease,
   resolveUvRelease,
+  resolveWebuiRelease,
   runInstall,
   runProcess,
   sha256File,
   tomlString,
+  updateLocalBot,
+  updateLocalWebui,
   uvAssetFor,
   verifyDigest,
 };

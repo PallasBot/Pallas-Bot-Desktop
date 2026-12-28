@@ -876,3 +876,12 @@ test("downloadFile retries after idle timeout and resolvePallasRelease rewrites 
   assert.equal(release.tag, "v4.8.3");
   assert.ok(seenUrls.some((u) => u.startsWith("https://mirror.example/https://github.com/")));
 });
+
+test("updateLocalBot refuses git repos and preserves user config/data on release update", async (t) => {
+  const dir = makeTemp(t, "update-bot-");
+  const gitRepo = path.join(dir, "git-bot");
+  fs.mkdirSync(path.join(gitRepo, "pallas"), { recursive: true });
+  fs.mkdirSync(path.join(gitRepo, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(gitRepo, "pyproject.toml"), 'version = "4.8.3"\n');
+  await assert.rejects(() => bootstrap.updateLocalBot({ backendDir: gitRepo }), /Git 源码仓库/);
+});

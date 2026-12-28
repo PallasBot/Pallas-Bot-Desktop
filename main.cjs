@@ -23,7 +23,7 @@ const {
   canOfferSetup, checkSetupPort, existingConsolePort, installedWindows, scrubSetupLog,
   setupStatus, trustedSetupSender, validateBackendDir, validateSetupChoice, validateSetupOptions,
 } = require("./lib/first-run.cjs");
-const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, pathKey, pendingSyncDirs, resolveLayout, runInstall } = require("./installer/bootstrap.cjs");
+const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, pathKey, pendingSyncDirs, resolveLayout, runInstall, updateLocalBot, updateLocalWebui } = require("./installer/bootstrap.cjs");
 const { DEFAULT_CONSOLE_URL, buildHealthUrl, normalizeConsoleUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
 const { createBackendManager } = require("./lib/backend.cjs");
 const { checkForDesktopUpdate } = require("./lib/updater.cjs");
@@ -60,11 +60,52 @@ let setupTask = null;
 let setupAbortController = null;
 let selectedSetupDir = "";
 let availableUpdate = null;
+let latestReleaseInfo = null;
+let releaseInfoFetching = false;
+let componentUpdate = null;
 let announcedInitialKeyPath = "";
 let closePromptOpen = false;
 
+async function resolveRedirectTag(repo) {
+  const url = `https://github.com/${repo}/releases/latest`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const fetcher = await setupFetch(null, "");
+    const response = await fetcher(url, {
+      headers: { "User-Agent": "Pallas-Bot-Desktop" },
+      redirect: "follow",
+      signal: controller.signal,
+    });
+    const target = String(response?.headers?.get?.("location") || response?.url || "");
+    const match = /\/releases\/tag\/([^/?#]+)/.exec(target);
+    return match ? decodeURIComponent(match[1]) : "";
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function prefetchLatestReleaseInfo() {
+  if (releaseInfoFetching || latestReleaseInfo || config?.smokeTest) return;
+  releaseInfoFetching = true;
+  void Promise.all([
+    resolveRedirectTag("PallasBot/Pallas-Bot"),
+    resolveRedirectTag("PallasBot/Pallas-Bot-WebUI"),
+  ]).then(([bot, webui]) => {
+    if (bot || webui) {
+      latestReleaseInfo = { bot: bot || "", webui: webui || "" };
+      sendStatus();
+    }
+  }).finally(() => {
+    releaseInfoFetching = false;
+  });
+}
+
 function setSetup(next) {
   setup = next;
+  if (next && next.phase === "offer") prefetchLatestReleaseInfo();
   sendStatus();
 }
 
@@ -121,6 +162,68 @@ function sendStatus() {
   }
 }
 
+function readLocalComponentVersions() {
+  const dir = config?.backendCwd || installLayout?.backendDir || "";
+  if (!dir || !isPallasBotDir(dir)) return null;
+  let bot = "";
+  let webui = "";
+  const isGitRepo = fs.existsSync(path.join(dir, ".git"));
+  try {
+    const toml = fs.readFileSync(path.join(dir, "pyproject.toml"), "utf8");
+    const m = toml.match(/^\s*version\s*=\s*["']([^"']+)["']/m);
+    if (m) bot = m[1].startsWith("v") ? m[1] : `v${m[1]}`;
+  } catch {
+    /* ignore */
+  }
+  try {
+    const raw = fs.readFileSync(path.join(dir, "data", "pb_webui", "public-react", "console-version.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.version === "string" && parsed.version.trim()) webui = parsed.version.trim();
+  } catch {
+    /* ignore */
+  }
+  return { bot, webui, isGitRepo };
+}
+
+function hasLocalBackendPidFiles() {
+  const dir = config?.backendCwd || "";
+  if (!dir) return false;
+  const runDir = path.join(dir, "data", "pallas_unified", "run");
+  try {
+    return fs.existsSync(runDir) && fs.readdirSync(runDir).some((name) => name.endsWith(".pid"));
+  } catch {
+    return false;
+  }
+}
+
+function isLocalConsoleUrl() {
+  try {
+    const u = new URL(config?.consoleUrl || "");
+    return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+async function stopConfiguredLocalBackend() {
+  if (backend?.isRunning()) {
+    return backend.stopAndWait(3000, 1500);
+  }
+  if (!config?.backendCwd || !isLocalConsoleUrl()) return true;
+  if (!consoleReady && !hasLocalBackendPidFiles()) return true;
+  const cmd = config.backendCommand || (installLayout?.uvDir ? findUvBinary(installLayout.uvDir) : "") || "uv";
+  const env = { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
+  if (path.isAbsolute(cmd) && /^uv(?:\.exe)?$/i.test(path.basename(cmd))) {
+    env.PATH = [path.dirname(cmd), process.env.PATH].filter(Boolean).join(path.delimiter);
+  }
+  log(`stopping local backend in ${config.backendCwd} via ${cmd} run pallas stop`);
+  await new Promise((resolve) => {
+    execFile(cmd, ["run", "pallas", "stop"], { cwd: config.backendCwd, env, windowsHide: true, timeout: 8000 }, () => resolve());
+  });
+  consoleReady = false;
+  return true;
+}
+
 function buildStatus(extra = {}) {
   const backendStatus = backend
     ? backend.getStatus()
@@ -150,6 +253,15 @@ function buildStatus(extra = {}) {
     logDir,
     logFile,
     closeToTray: config?.closeToTray ?? false,
+    closeActionConfirmed: config?.closeActionConfirmed ?? false,
+    autoStartBackend: config?.autoStartBackend ?? false,
+    autoLaunch: config?.autoLaunch ?? false,
+    canAutoLaunch: canAutoLaunch(),
+    availableUpdate,
+    latestReleaseInfo,
+    localVersions: readLocalComponentVersions(),
+    componentUpdate,
+    hasBackendLogs: Boolean(backendLogsDir()),
     canResetToSetup: Boolean(installLayout && !setupTask && !setup),
     ...(setup ? { setup } : {}),
     ...extra,
@@ -639,6 +751,16 @@ function backendLogsDir() {
   return "";
 }
 
+async function openDesktopSettingsView() {
+  prefetchLatestReleaseInfo();
+  showMainWindow();
+  await showLoadingPage({ force: true });
+  sendStatus();
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send("desktop:navigate-view", "settings");
+  }
+}
+
 function updateTrayMenu() {
   if (!tray) return;
   const backendStatus = backend?.getStatus();
@@ -678,10 +800,23 @@ function updateTrayMenu() {
       },
     },
     {
+      label: "停止后端",
+      enabled: Boolean(!setupTask && (backendStatus?.running || (consoleReady && config?.backendCwd && isLocalConsoleUrl()))),
+      click: () => {
+        void stopBackendAction();
+      },
+    },
+    {
       label: "重启托管后端",
       enabled: managed && !setupTask && (Boolean(backendStatus?.running) || !consoleReady),
       click: () => {
         void restartBackend();
+      },
+    },
+    {
+      label: "桌面设置…",
+      click: () => {
+        void openDesktopSettingsView();
       },
     },
     {
@@ -831,6 +966,16 @@ async function startBackend() {
   sendStatus();
   if (status.lastError || !status.running) return { ok: false, error: status.lastError || "后端未启动。" };
   void ensureConsole({ force: true });
+  return { ok: true };
+}
+
+async function stopBackendAction() {
+  if (setupTask || componentUpdate?.running) return { ok: false, error: "请等待当前任务完成。" };
+  await stopConfiguredLocalBackend();
+  consoleReady = false;
+  trayMenuDirty = true;
+  await showLoadingPage({ force: true });
+  sendStatus();
   return { ok: true };
 }
 
@@ -1206,7 +1351,58 @@ function registerIpcHandlers() {
     return { ok: true };
   });
   ipcMain.handle("desktop:start-backend", () => startBackend());
+  ipcMain.handle("desktop:stop-backend", () => stopBackendAction());
   ipcMain.handle("desktop:restart-backend", () => restartBackend());
+  ipcMain.handle("desktop:refresh-release-info", async (event) => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) return { ok: false };
+    latestReleaseInfo = null;
+    prefetchLatestReleaseInfo();
+    return { ok: true };
+  });
+  ipcMain.handle("desktop:update-component", async (event, target) => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) {
+      return { ok: false, error: "无法从此页面执行更新。" };
+    }
+    if (setupTask || componentUpdate?.running) return { ok: false, error: "已有安装或更新任务正在运行。" };
+    const backendDir = config?.backendCwd || "";
+    if (!backendDir || !isPallasBotDir(backendDir)) {
+      return { ok: false, error: "请先选择有效的本地后端目录。" };
+    }
+    if (target !== "bot" && target !== "webui") return { ok: false, error: "不支持的更新目标。" };
+    const label = target === "bot" ? "Pallas-Bot" : "控制台 WebUI";
+    componentUpdate = { target, running: true, detail: `正在准备更新 ${label}…`, percent: null, error: "" };
+    sendStatus();
+    const logger = createLogger(path.join(logDir, "install.log"));
+    try {
+      if (target === "bot") {
+        await stopConfiguredLocalBackend();
+      }
+      const fetchImpl = await setupFetch(null, "");
+      const uvPath = config.backendCommand || (installLayout?.uvDir ? findUvBinary(installLayout.uvDir) : "") || "uv";
+      const onProgress = (progress) => {
+        componentUpdate = {
+          target,
+          running: true,
+          percent: Number.isFinite(progress?.percent) ? progress.percent : null,
+          detail: progress?.detail || `正在更新 ${label}…`,
+          error: "",
+        };
+        sendStatus();
+      };
+      const result = target === "bot"
+        ? await updateLocalBot({ backendDir, uvPath, fetchImpl, log: logger, onProgress })
+        : await updateLocalWebui({ backendDir, fetchImpl, log: logger, onProgress });
+      componentUpdate = { target, running: false, percent: 100, detail: `${label} 已更新到 ${result.version}`, error: "" };
+      sendStatus();
+      return { ok: true, version: result.version };
+    } catch (error) {
+      const msg = error?.message || String(error);
+      logger(`更新 ${label} 失败：${msg}`);
+      componentUpdate = { target, running: false, percent: null, detail: "", error: msg };
+      sendStatus();
+      return { ok: false, error: msg };
+    }
+  });
   ipcMain.handle("desktop:select-backend-dir", () => chooseBackendDir());
   ipcMain.handle("desktop:set-console-url", async (event, rawUrl) => {
     if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL) || setupTask) {
@@ -1251,6 +1447,72 @@ function registerIpcHandlers() {
       log(`unable to open backend logs: ${error?.message || error}`);
     }
     return { ok: false, error: "无法打开后端日志目录。" };
+  });
+  ipcMain.handle("desktop:update-desktop-settings", (event, patch) => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) {
+      return { ok: false, error: "无法从此页面修改桌面设置。" };
+    }
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      return { ok: false, error: "设置参数无效。" };
+    }
+    const nextPatch = {};
+    if ("autoStartBackend" in patch) nextPatch.autoStartBackend = Boolean(patch.autoStartBackend);
+    if ("closeToTray" in patch) {
+      nextPatch.closeToTray = Boolean(patch.closeToTray);
+      nextPatch.closeActionConfirmed = true;
+    }
+    if ("closeActionConfirmed" in patch) nextPatch.closeActionConfirmed = Boolean(patch.closeActionConfirmed);
+    if ("autoLaunch" in patch) {
+      if (!canAutoLaunch()) return { ok: false, error: "当前环境不支持开机自启。" };
+      nextPatch.autoLaunch = Boolean(patch.autoLaunch);
+    }
+    if (Object.keys(nextPatch).length === 0) return { ok: true };
+    const prevAutoLaunch = Boolean(config.autoLaunch);
+    let appliedAutoLaunch = false;
+    try {
+      if ("autoLaunch" in nextPatch) {
+        setAutoLaunch(nextPatch.autoLaunch);
+        appliedAutoLaunch = true;
+      }
+      updateSettingsFile(config.settingsPath, nextPatch);
+      Object.assign(config, nextPatch);
+    } catch (error) {
+      log(`update desktop settings failed: ${error?.message || error}`);
+      if (appliedAutoLaunch) {
+        try {
+          setAutoLaunch(prevAutoLaunch);
+        } catch {
+          /* ignore rollback failure */
+        }
+      }
+      return { ok: false, error: error.message || "保存桌面设置失败。" };
+    }
+    updateTrayMenu();
+    sendStatus();
+    return { ok: true };
+  });
+  ipcMain.handle("desktop:open-console", async (event) => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) return { ok: false };
+    if (!consoleReady || !mainWindow || mainWindow.isDestroyed()) {
+      void ensureConsole({ force: true });
+      return { ok: true };
+    }
+    await mainWindow.loadURL(config.consoleUrl).catch((error) => {
+      log(`failed to return to console: ${error?.message || error}`);
+    });
+    return { ok: true };
+  });
+  ipcMain.handle("desktop:open-external", (event, url) => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) return { ok: false };
+    openExternalUrl(String(url || ""));
+    return { ok: true };
+  });
+  ipcMain.handle("desktop:open-backend-dir", async (event) => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) return { ok: false };
+    const targetDir = config?.backendCwd || installLayout?.backendDir || "";
+    if (!targetDir || !fs.existsSync(targetDir)) return { ok: false, error: "尚未找到后端目录。" };
+    const err = await shell.openPath(targetDir);
+    return err ? { ok: false, error: err } : { ok: true };
   });
   ipcMain.handle("desktop:open-logs", async () => {
     try {
@@ -1341,11 +1603,12 @@ if (!hasLock) {
       return;
     }
     quitting = true;
-    if (shutdownComplete || (!shutdownInProgress && !backend?.isRunning())) return;
+    const hasLocalToStop = Boolean(backend?.isRunning() || (config?.backendCwd && isLocalConsoleUrl() && (consoleReady || hasLocalBackendPidFiles())));
+    if (shutdownComplete || (!shutdownInProgress && !hasLocalToStop)) return;
     event.preventDefault();
     if (shutdownInProgress) return;
     shutdownInProgress = true;
-    void backend.stopAndWait(3000, 1500).finally(() => {
+    void stopConfiguredLocalBackend().finally(() => {
       shutdownComplete = true;
       app.quit();
     });
