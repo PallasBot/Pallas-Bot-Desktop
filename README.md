@@ -1,5 +1,5 @@
 <div align="center">
-  <img alt="Pallas-Bot" src="assets/icon.png" width="220" height="220" />
+  <img alt="Pallas-Bot Desktop" src="docs/assets/project-icon.png" width="220" height="220" />
   <h1>Pallas-Bot Desktop</h1>
 
   <p><em>「我是来自米诺斯的祭司帕拉斯，会在罗德岛休息一段时间......<br>虽然这么说，我渴望以美酒和戏剧被招待，更渴望走向战场。」</em></p>
