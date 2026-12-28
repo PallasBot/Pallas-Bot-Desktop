@@ -1,5 +1,19 @@
 # Pallas-Bot Desktop
 
+## [0.1.0-beta.6](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.6)
+
+### Added
+
+- 启动桌面应用或切换已有后端目录后，默认停留在初始页面等待用户点击「启动后端」确认拉起，并在托盘提供「启动应用时自动启动后端」开关。
+- 首次点击窗口右上角关闭时新增确认弹窗，支持选择「最小化到托盘 / 直接退出」并记住偏好。
+- 检测到首次生成的 `default_login_password.txt` 时，首次进入控制台弹窗展示初始登录密钥并支持一键复制，托盘同步提供「复制初始登录密钥」入口。
+- 首次设置「网络与高级选项」新增 GitHub 令牌输入框，用于避免 GitHub API 403 限流并同步写入 `config/pallas.toml` 的 `[env].PALLAS_PROTOCOL_GITHUB_TOKEN`。
+
+### Fixed
+
+- 统一使用 Electron `net.request` 发起安装下载与版本解析，修复代理环境下 GitHub 302 重定向解析失败的问题。
+- 在「更改后端安装目录」按钮下方就近显示目录校验错误，避免展开高级选项时漏看顶部提示。
+
 ## [0.1.0-beta.5](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.5)
 
 ### Added
