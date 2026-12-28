@@ -38,6 +38,12 @@ jobs:
           Get-FileHash $setup,$portable -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
           } | Set-Content SHA256SUMS.txt -Encoding ascii
+          $unsafe = "$env:RUNNER_TEMP\Pallas Unsafe"
+          New-Item -ItemType Directory -Path $unsafe -Force | Out-Null
+          Set-Content "$unsafe\keep.txt" "user data"
+          $blocked = Start-Process ".\$setup" -ArgumentList "/S /D=$unsafe" -Wait -PassThru
+          if ($blocked.ExitCode -eq 0 -or !(Test-Path "$unsafe\keep.txt")) { throw 'Installer did not reject non-empty directory' }
+          Remove-Item -Recurse -Force $unsafe
           $dir = "$env:RUNNER_TEMP\Pallas Test"
           $install = Start-Process ".\$setup" -ArgumentList "/S /D=$dir" -Wait -PassThru
           if ($install.ExitCode -ne 0 -or !(Test-Path "$dir\resources\desktop-installed") -or !(Test-Path "$dir\Pallas-Bot.exe")) { throw 'Install failed' }

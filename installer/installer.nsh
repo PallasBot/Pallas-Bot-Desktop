@@ -4,6 +4,52 @@
   !ifndef ONE_CLICK
     ; Keep the native directory and finish pages (including tab order and DPI scaling).
     !define MUI_DIRECTORYPAGE_TEXT_TOP "$(PallasDirectoryText)"
+    !define MUI_PAGE_CUSTOMFUNCTION_LEAVE PallasVerifyInstallDir
+
+    Function PallasVerifyInstallDir
+      ; Always reject directories containing a Pallas-Bot backend or Git repository.
+      ${If} ${FileExists} "$INSTDIR\pyproject.toml"
+      ${OrIf} ${FileExists} "$INSTDIR\bot.py"
+      ${OrIf} ${FileExists} "$INSTDIR\pallas\*.*"
+      ${OrIf} ${FileExists} "$INSTDIR\config\pallas.toml"
+      ${OrIf} ${FileExists} "$INSTDIR\.git\*.*"
+        MessageBox MB_ICONSTOP|MB_OK "$(PallasDirUnsafeText)" /SD IDOK
+        Abort
+      ${EndIf}
+
+      ; Allow a new directory or an existing standalone desktop installation.
+      ${IfNot} ${FileExists} "$INSTDIR\*.*"
+        Return
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\resources\desktop-installed"
+        Return
+      ${EndIf}
+
+      ; Reject any other non-empty directory because uninstall/upgrade removes $INSTDIR.
+      Push $0
+      Push $1
+      FindFirst $0 $1 "$INSTDIR\*.*"
+      ${DoWhile} $1 != ""
+        ${If} $1 != "."
+        ${AndIf} $1 != ".."
+          FindClose $0
+          Pop $1
+          Pop $0
+          MessageBox MB_ICONSTOP|MB_OK "$(PallasDirUnsafeText)" /SD IDOK
+          Abort
+        ${EndIf}
+        FindNext $0 $1
+      ${Loop}
+      FindClose $0
+      Pop $1
+      Pop $0
+    FunctionEnd
+
+    !macro customInit
+      ${If} ${Silent}
+        Call PallasVerifyInstallDir
+      ${EndIf}
+    !macroend
 
     !macro customFinishPage
       !define MUI_FINISHPAGE_TEXT "$(PallasFinishText)"
@@ -27,7 +73,8 @@
 
 !macro PallasEnglishFallback language
   !ifdef LANG_${language}
-    LangString PallasDirectoryText ${LANG_${language}} "Choose where to install the desktop app. Bot data and database settings are stored separately."
+    LangString PallasDirectoryText ${LANG_${language}} "Choose a separate folder for the desktop app. Do not install into an existing Pallas-Bot backend or non-empty folder."
+    LangString PallasDirUnsafeText ${LANG_${language}} "The selected folder already contains other files or a Pallas-Bot backend. Installing here may delete those files during upgrade or uninstall. Please choose a separate empty folder."
     LangString PallasFinishText ${LANG_${language}} "The desktop app is installed.$\r$\n$\r$\nIf local Bot setup is needed, the app will guide you after opening. This installer does not install or change the database."
     LangString PallasLaunchText ${LANG_${language}} "Open Pallas-Bot"
   !endif
@@ -37,7 +84,8 @@
   !ifndef BUILD_UNINSTALLER
     !ifndef ONE_CLICK
       !ifdef LANG_SIMPCHINESE
-        LangString PallasDirectoryText ${LANG_SIMPCHINESE} "选择桌面应用的安装位置。Bot 数据和数据库设置会单独保存，不受此位置影响。"
+        LangString PallasDirectoryText ${LANG_SIMPCHINESE} "选择桌面应用的独立安装目录（请勿安装到已有 Pallas-Bot 后端或非空目录，Bot 数据会单独保存）。"
+        LangString PallasDirUnsafeText ${LANG_SIMPCHINESE} "所选目录已有其他文件或 Pallas-Bot 后端，不能将桌面应用安装于此（升级或卸载时可能清空该目录）。请选择一个单独的空目录。"
         LangString PallasFinishText ${LANG_SIMPCHINESE} "桌面应用已安装。$\r$\n$\r$\n如需配置本地 Bot，打开应用后会有引导。安装器不会安装或修改数据库。"
         LangString PallasLaunchText ${LANG_SIMPCHINESE} "打开 Pallas-Bot"
       !endif
