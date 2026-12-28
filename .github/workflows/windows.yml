@@ -43,7 +43,7 @@ jobs:
           if ($install.ExitCode -ne 0 -or !(Test-Path "$dir\resources\desktop-installed") -or !(Test-Path "$dir\Pallas-Bot.exe")) { throw 'Install failed' }
       - name: Prepare SQLite backend and open the installed console
         env:
-          PALLAS_BOT_VERSION: v4.8.0
+          PALLAS_BOT_VERSION: v4.8.2
         run: |
           node -e "require('./installer/bootstrap.cjs').runInstall({log:console.log}).catch(e=>{console.error(e);process.exitCode=1})"
           if ($LASTEXITCODE) { throw 'Backend setup failed' }
@@ -54,6 +54,9 @@ jobs:
             }
             throw 'Console smoke test failed'
           }
+          Start-Sleep -Seconds 2
+          $leftover = Get-NetTCPConnection -LocalPort 8088 -State Listen -ErrorAction SilentlyContinue
+          if ($leftover) { throw 'Backend process left port 8088 listening after exit' }
       - name: Verify uninstall preserves backend configuration
         run: |
           $dir = "$env:RUNNER_TEMP\Pallas Test"

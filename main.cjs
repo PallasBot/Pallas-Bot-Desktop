@@ -372,8 +372,12 @@ function createWindow() {
       log(`smoke test loaded ${url}`);
       setTimeout(() => {
         quitting = true;
-        backend?.stop();
-        app.exit(0);
+        const finish = () => app.exit(0);
+        if (backend?.isRunning()) {
+          void backend.stopAndWait(2500, 1500).finally(finish);
+        } else {
+          finish();
+        }
       }, 300);
     }
   });
@@ -560,8 +564,7 @@ async function chooseBackendDir() {
     autoDetectedCommand = false;
   }
   if (backend?.isRunning()) {
-    backend.stop();
-    await backend.waitForExit(3000);
+    await backend.stopAndWait(3000, 1500);
   }
   detectionAttempted = false;
   detection = null;
@@ -721,8 +724,12 @@ async function onReady() {
       if (!quitting) {
         log("smoke test timeout");
         quitting = true;
-        backend?.stop();
-        app.exit(2);
+        const finish = () => app.exit(2);
+        if (backend?.isRunning()) {
+          void backend.stopAndWait(2500, 1500).finally(finish);
+        } else {
+          finish();
+        }
       }
     }, 75000);
   }
@@ -743,8 +750,7 @@ if (!hasLock) {
     if (backend?.isRunning() && !shutdownInProgress) {
       event.preventDefault();
       shutdownInProgress = true;
-      backend.stop();
-      void backend.waitForExit(3000).then(() => app.quit());
+      void backend.stopAndWait(3000, 1500).finally(() => app.quit());
     }
   });
   app.on("window-all-closed", () => {
