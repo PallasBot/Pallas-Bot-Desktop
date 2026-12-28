@@ -130,3 +130,22 @@ test("Windows setup and sync markers match a differently cased backend path", t 
   assert.equal(run("setupPending()"), true);
   assert.equal(run("setupPending(root + '/other')"), false);
 });
+
+test("resetToSetup clears backend binding while preserving tray preferences and offers setup again", async t => {
+  const { config, run, root } = desktop(t);
+  fs.writeFileSync(config.settingsPath, JSON.stringify({
+    backendCwd: root,
+    backendCommand: "uv",
+    consoleUrl: "http://127.0.0.1:9099/pallas/",
+    closeToTray: false,
+  }));
+  run("installLayout = { baseDir: root, backendDir: root + '/backend', logFile: root + '/setup.log' }");
+  run("config.backendCwd = root; config.backendCommand = 'uv'; showLoadingPage = async () => {}");
+  const res = await run("resetToSetup()");
+  assert.equal(res.ok, true);
+  assert.equal(config.backendCwd, "");
+  assert.equal(run("setup.phase"), "offer");
+  const saved = JSON.parse(fs.readFileSync(config.settingsPath, "utf8"));
+  assert.equal(saved.backendCwd, undefined);
+  assert.equal(saved.closeToTray, false);
+});

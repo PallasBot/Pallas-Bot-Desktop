@@ -197,4 +197,12 @@ test("gracefulStop exits cleanly without forced kill, and ENOENT/launcher errors
   manager3.start();
   child3.emit("error", Object.assign(new Error("spawn uv ENOENT"), { code: "ENOENT" }));
   assert.match(manager3.getStatus().lastError, /未找到 uv/);
+
+  const child4 = createFakeChild(9900);
+  const manager4 = createBackendManager({ command: "uv", cwd: dir, logFile: path.join(dir, "b4.log"), spawnImpl: () => child4 });
+  manager4.start();
+  child4.stderr.emit("data", "error: Project virtual environment directory `.venv` cannot be used\n");
+  child4.exitCode = 2;
+  child4.emit("exit", 2, null);
+  assert.match(manager4.getStatus().lastError, /Project virtual environment/);
 });

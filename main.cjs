@@ -23,7 +23,7 @@ const {
   setupStatus, trustedSetupSender, validateBackendDir, validateSetupChoice, validateSetupOptions,
 } = require("./lib/first-run.cjs");
 const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, pathKey, pendingSyncDirs, resolveLayout, runInstall } = require("./installer/bootstrap.cjs");
-const { buildHealthUrl, normalizeConsoleUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
+const { DEFAULT_CONSOLE_URL, buildHealthUrl, normalizeConsoleUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
 const { createBackendManager } = require("./lib/backend.cjs");
 const { checkForDesktopUpdate } = require("./lib/updater.cjs");
 const {
@@ -147,6 +147,7 @@ function buildStatus(extra = {}) {
     logDir,
     logFile,
     closeToTray: config?.closeToTray ?? false,
+    canResetToSetup: Boolean(installLayout && !setupTask && !setup),
     ...(setup ? { setup } : {}),
     ...extra,
   };
@@ -595,6 +596,14 @@ function updateTrayMenu() {
         void chooseBackendDir();
       },
     },
+    ...(installLayout ? [{
+      label: "返回首次设置…",
+      enabled: !setupTask && !setup,
+      click: () => {
+        showMainWindow();
+        void resetToSetup();
+      },
+    }] : []),
     { type: "separator" },
     {
       label: "打开后端目录",
@@ -883,6 +892,50 @@ function setConsoleUrl(consoleUrl) {
   config.healthUrl = buildHealthUrl(consoleUrl);
 }
 
+async function resetToSetup(event) {
+  if (event && !trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) {
+    return { ok: false, error: "无法从此页面返回首次设置。" };
+  }
+  if (!installLayout) return { ok: false, error: "当前版本不支持首次设置向导。" };
+  if (setupTask) return { ok: false, error: "请等待当前设置完成。" };
+  if (backend?.isRunning() && !await backend.stopAndWait(3000, 1500)) {
+    return { ok: false, error: "未能确认后端已停止，请稍后重试。" };
+  }
+  try {
+    updateSettingsFile(config.settingsPath, {
+      backendCwd: undefined,
+      backendCommand: undefined,
+      backendArgs: undefined,
+      consoleUrl: undefined,
+    });
+  } catch (error) {
+    log(`reset settings failed: ${error?.message || error}`);
+    return { ok: false, error: error.message };
+  }
+  ++loadGeneration;
+  setConsoleUrl(DEFAULT_CONSOLE_URL);
+  config.backendCwd = "";
+  config.backendCommand = "";
+  config.backendArgs = [];
+  autoDetectedCommand = false;
+  detection = { source: "none" };
+  detectionAttempted = true;
+  backend = null;
+  consoleReady = false;
+  healthMessage = "";
+  selectedSetupDir = "";
+  trayMenuDirty = true;
+  await showLoadingPage({ force: true });
+  const dir = installLayout.backendDir;
+  try {
+    setSetup({ phase: "offer", ...setupDirectoryInfo(dir) });
+  } catch (error) {
+    setSetup({ phase: "error", backendDir: dir, error: error.message });
+  }
+  log("returned to first-run setup");
+  return { ok: true };
+}
+
 function startFirstRun(event, input) {
   if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) {
     return { ok: false, error: "无法从此页面执行首次设置。" };
@@ -893,6 +946,7 @@ function startFirstRun(event, input) {
   let options;
   let choice;
   let info;
+  let overwriteConfig = false;
   try {
     options = validateSetupOptions(input);
     const dir = selectedSetupDir || installLayout.backendDir;
@@ -900,8 +954,11 @@ function startFirstRun(event, input) {
     const target = validateBackendDir(dir, path.dirname(process.execPath), inspectExistingBackend);
     if (selectedSetupDir && target !== selectedSetupDir) throw new Error("后端目录已变化，请重新选择。");
     info = setupDirectoryInfo(dir);
-    if (info.reuseConfig) options.consolePort = info.consolePort;
-    choice = info.reuseConfig ? { backend: "sqlite" } : { ...validateSetupChoice(input), superusers: options.superusers };
+    overwriteConfig = Boolean(info.reuseConfig && input?.overwriteDbConfig);
+    if (info.reuseConfig && !overwriteConfig) options.consolePort = info.consolePort;
+    choice = info.reuseConfig && !overwriteConfig
+      ? { backend: "sqlite" }
+      : { ...validateSetupChoice(input), superusers: options.superusers };
   } catch (error) {
     return { ok: false, error: error.message };
   }
@@ -909,8 +966,8 @@ function startFirstRun(event, input) {
   ++loadGeneration;
   trayMenuDirty = true;
   setupAbortController = new AbortController();
-  setSetup(setupStatus("running", "connection", info.reuseConfig));
-  setupTask = performSetup(info, choice, options, setupAbortController.signal);
+  setSetup(setupStatus("running", "connection", info.reuseConfig && !overwriteConfig));
+  setupTask = performSetup(info, choice, { ...options, overwriteConfig }, setupAbortController.signal);
   return setupTask;
 }
 
@@ -942,7 +999,7 @@ async function performSetup(info, choice, options, signal) {
     fs.mkdirSync(layout.baseDir, { recursive: true });
     fs.writeFileSync(pendingPath, layout.backendDir);
     const result = await runInstall({
-      layout, dbChoice: choice, network, consolePort, signal, fetchImpl, log: logLine,
+      layout, dbChoice: choice, overwriteConfig: Boolean(options.overwriteConfig), network, consolePort, signal, fetchImpl, log: logLine,
       onStage(next) {
         stage = next;
         setSetup(setupStatus("running", stage, info.reuseConfig));
@@ -988,6 +1045,7 @@ async function performSetup(info, choice, options, signal) {
 function registerIpcHandlers() {
   ipcMain.handle("desktop:get-status", () => buildStatus());
   ipcMain.handle("desktop:setup-local", startFirstRun);
+  ipcMain.handle("desktop:reset-to-setup", resetToSetup);
   ipcMain.handle("desktop:choose-setup-backend-dir", chooseSetupBackendDir);
   ipcMain.handle("desktop:cancel-setup", event => {
     if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL) || !setupTask) return { ok: false };

@@ -238,6 +238,10 @@
         <progress id="setup-progress" max="100" aria-label="当前步骤进度" hidden></progress>
         <div id="progress-detail" hidden></div>
         <form id="setup-form" hidden>
+          <label id="overwrite-db-row" style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 13px; cursor: pointer;" hidden>
+            <input type="checkbox" id="overwrite-db" />
+            <span>重新选择数据库（原 pallas.toml 将自动备份）</span>
+          </label>
           <fieldset id="db-choice">
             <legend>选择数据库</legend>
             <div class="db-options">
@@ -301,6 +305,7 @@
         </details>
         <div class="utility" aria-label="辅助操作">
           <button type="button" id="restart-backend" disabled>重启托管后端</button>
+          <button type="button" id="reset-setup" hidden>返回首次设置</button>
           <button type="button" id="open-backend-logs" hidden>打开后端日志</button>
           <button type="button" id="open-logs">打开日志</button>
           <button type="button" id="quit">退出</button>
@@ -320,7 +325,10 @@
       const retryBtn = document.getElementById("retry");
       const selectDirBtn = document.getElementById("select-dir");
       const restartBtn = document.getElementById("restart-backend");
+      const resetSetupBtn = document.getElementById("reset-setup");
       const backendLogsBtn = document.getElementById("open-backend-logs");
+      const overwriteDbRow = document.getElementById("overwrite-db-row");
+      const overwriteDb = document.getElementById("overwrite-db");
       const logsBtn = document.getElementById("open-logs");
       const quitBtn = document.getElementById("quit");
       const connectUrlBox = document.getElementById("connect-url-box");
@@ -403,11 +411,14 @@
         cancelBtn.disabled = false;
         if (setupForm.hidden) return;
         changeDir.disabled = Boolean(busy);
-        document.getElementById("admins").hidden = Boolean(setup.reuseConfig);
         const reuse = Boolean(setup.reuseConfig);
-        if (setupDir.textContent !== setup.backendDir || consolePort.readOnly !== reuse) {
+        const editingDb = !reuse || overwriteDb.checked;
+        overwriteDbRow.hidden = !reuse;
+        overwriteDb.disabled = Boolean(busy);
+        document.getElementById("admins").hidden = !editingDb;
+        if (setupDir.textContent !== setup.backendDir || consolePort.readOnly !== !editingDb) {
           setText(setupDir, setup.backendDir);
-          consolePort.readOnly = reuse;
+          consolePort.readOnly = !editingDb;
           consolePort.value = setup.consolePort ?? 8088;
           schedulePortCheck();
         }
@@ -478,9 +489,14 @@
         retryBtn.hidden = setupVisible;
         connectionInfo.hidden = setupVisible;
         setupBtn.disabled = settingUp || Boolean(busy);
-        dbChoice.hidden = Boolean(setup?.reuseConfig);
+        const reuseExisting = Boolean(setup?.reuseConfig);
+        const hideDbChoice = reuseExisting && !overwriteDb.checked;
+        dbChoice.hidden = hideDbChoice;
         dbChoice.disabled = settingUp || Boolean(busy) || dbChoice.hidden;
-        if (!setupVisible) dbPassword.value = proxy.value = "";
+        if (!setupVisible) {
+          dbPassword.value = proxy.value = "";
+          overwriteDb.checked = false;
+        }
         setText(setupBtn, settingUp ? "正在准备…" : detectedExistingPallasPort ? "直接连接控制台" : setup?.phase === "error" ? "重试准备" : "准备并启动");
         setText(urlEl, status?.consoleUrl || "—");
         setText(dirEl, status?.backendDir || "尚未选择");
@@ -492,12 +508,13 @@
         if (!connectUrlBox.hidden && !customConsoleUrl.value && status?.consoleUrl) {
           customConsoleUrl.value = status.consoleUrl;
         }
+        resetSetupBtn.hidden = !host?.resetToSetup || !status?.canResetToSetup || Boolean(status?.consoleReady);
         backendLogsBtn.hidden = !status?.backendDir;
         restartBtn.hidden = setupVisible && !backend.managed;
         restartBtn.disabled = !host || !backend.managed || (Boolean(status?.consoleReady) && !backend.running);
         restartBtn.title = backend.managed ? "" : "外部启动的后端请在原终端重启";
 
-        for (const el of [retryBtn, selectDirBtn, restartBtn, backendLogsBtn, logsBtn, quitBtn]) {
+        for (const el of [retryBtn, selectDirBtn, restartBtn, resetSetupBtn, backendLogsBtn, logsBtn, quitBtn]) {
           el.setAttribute("aria-disabled", String(!host || Boolean((busy && el !== quitBtn && el !== logsBtn && el !== backendLogsBtn) || (settingUp && el !== logsBtn && el !== backendLogsBtn))));
         }
         const chooseFirst = status?.detectionSource === "none" && !backend.managed && !status?.consoleReady;
@@ -584,6 +601,7 @@
         };
         const choice = {
           ...db,
+          overwriteDbConfig: Boolean(overwriteDb.checked),
           superusers: dbChoice.hidden ? "" : document.getElementById("superusers").value,
           backendDir: setupDir.textContent,
           consolePort: consolePort.value,
@@ -599,9 +617,11 @@
         });
       });
 
+      overwriteDb.addEventListener("change", () => render());
       retryBtn.addEventListener("click", () => void run(retryBtn, "正在重新检查后端", () => host.retry()));
       selectDirBtn.addEventListener("click", () => void run(selectDirBtn, "正在选择安装目录", () => host.selectBackendDir()));
       restartBtn.addEventListener("click", () => void run(restartBtn, "正在重启托管后端", () => host.restartBackend()));
+      resetSetupBtn.addEventListener("click", () => void run(resetSetupBtn, "正在返回首次设置", () => host.resetToSetup()));
       backendLogsBtn.addEventListener("click", () => void run(backendLogsBtn, "", () => host.openBackendLogs()));
       logsBtn.addEventListener("click", () => void run(logsBtn, "", () => host.openLogs()));
       quitBtn.addEventListener("click", () => void run(quitBtn, "", () => host.quit()));

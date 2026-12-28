@@ -963,7 +963,8 @@ async function runInstall(options = {}) {
   }
   const reusedExisting = state === "existing";
   const configPath = path.join(layout.backendDir, "config", "pallas.toml");
-  const writeInitialConfig = !reusedExisting || !fs.existsSync(configPath);
+  const overwriteConfig = Boolean(options.overwriteConfig);
+  const writeInitialConfig = !reusedExisting || !fs.existsSync(configPath) || overwriteConfig;
   const dbChoice = writeInitialConfig ? (options.dbChoice || readDbChoice({ env, log })) : null;
 
   const scrub = line => scrubSetupLog(line, dbChoice, network);
@@ -1051,12 +1052,20 @@ async function runInstall(options = {}) {
   checkCancelled(signal);
   if (dbChoice) {
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    try {
-      fs.writeFileSync(configPath, minimalPallasConfig({ ...dbChoice, consolePort }), { encoding: "utf8", flag: "wx", mode: 0o600 });
-      log(`已生成 ${dbChoice.backend} 配置：${configPath}`);
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      log(`已存在配置文件，保留不覆盖：${configPath}`);
+    if (overwriteConfig && fs.existsSync(configPath)) {
+      const backupPath = `${configPath}.bak-${Date.now()}`;
+      fs.copyFileSync(configPath, backupPath);
+      log(`已备份原有配置到：${backupPath}`);
+      fs.writeFileSync(configPath, minimalPallasConfig({ ...dbChoice, consolePort }), { encoding: "utf8", flag: "w", mode: 0o600 });
+      log(`已更新 ${dbChoice.backend} 配置：${configPath}`);
+    } else {
+      try {
+        fs.writeFileSync(configPath, minimalPallasConfig({ ...dbChoice, consolePort }), { encoding: "utf8", flag: "wx", mode: 0o600 });
+        log(`已生成 ${dbChoice.backend} 配置：${configPath}`);
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        log(`已存在配置文件，保留不覆盖：${configPath}`);
+      }
     }
   }
   const manifest = writeManifestFile(layout.manifestPath, { uvPath, backendDir: layout.backendDir, log });
