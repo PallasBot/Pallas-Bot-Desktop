@@ -8,15 +8,21 @@ const {
   dialog,
   ipcMain,
   nativeImage,
+  net,
+  session,
   shell,
 } = require("electron");
 const fs = require("node:fs");
 const os = require("node:os");
+const { Readable } = require("node:stream");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { canOfferSetup, installedWindows, scrubSetupLog, setupStatus, trustedSetupSender, validateSetupChoice } = require("./lib/first-run.cjs");
-const { createLogger, findUvBinary, resolveLayout, runInstall } = require("./installer/bootstrap.cjs");
-const { resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
+const {
+  canOfferSetup, checkSetupPort, existingConsolePort, installedWindows, scrubSetupLog,
+  setupStatus, trustedSetupSender, validateBackendDir, validateSetupChoice, validateSetupOptions,
+} = require("./lib/first-run.cjs");
+const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, pendingSyncDirs, resolveLayout, runInstall } = require("./installer/bootstrap.cjs");
+const { buildHealthUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
 const { createBackendManager } = require("./lib/backend.cjs");
 const {
   defaultBackendLaunch,
@@ -47,15 +53,24 @@ let autoDetectedCommand = false;
 let installLayout = null;
 let setup = null;
 let setupTask = null;
+let setupAbortController = null;
+let selectedSetupDir = "";
 
 function setSetup(next) {
   setup = next;
   sendStatus();
 }
 
-function setupPending() {
-  return installLayout && [".desktop-setup-pending", ".dependency-sync-pending"]
-    .some((name) => fs.existsSync(path.join(installLayout.baseDir, name)));
+function setupPending(dir = installLayout?.backendDir) {
+  if (!installLayout) return false;
+  const { baseDir, backendDir } = installLayout;
+  const pending = path.join(baseDir, ".desktop-setup-pending");
+  try {
+    if (fs.existsSync(pending) && (fs.readFileSync(pending, "utf8") || backendDir) === dir) return true;
+    return pendingSyncDirs(path.join(baseDir, ".dependency-sync-pending"), baseDir).has(dir);
+  } catch {
+    return true;
+  }
 }
 
 function defaultConfigExists() {
@@ -200,6 +215,11 @@ async function resolveDetectedBackend({ explicitCwd = config.backendCwd, force =
 }
 
 async function checkHealth() {
+  if (setupAllowed()) {
+    const state = await checkSetupPort(8088);
+    healthMessage = state === "occupied" ? "端口已被其他程序占用" : "";
+    return state === "pallas";
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2500);
   try {
@@ -261,7 +281,12 @@ async function ensureConsole({ force = false } = {}) {
       if (generation !== loadGeneration) return;
     }
     if (setupAllowed() && !setup) {
-      setSetup({ phase: "offer", reuseConfig: Boolean(defaultConfigExists()) });
+      const dir = selectedSetupDir || installLayout.backendDir;
+      try {
+        setSetup({ phase: "offer", ...setupDirectoryInfo(dir) });
+      } catch (error) {
+        setSetup({ phase: "error", backendDir: dir, error: error.message });
+      }
     } else if (!setupAllowed() && setup) {
       setSetup(null);
     }
@@ -539,7 +564,7 @@ async function chooseBackendDir() {
   if (result.canceled || !result.filePaths?.length) return { ok: false, canceled: true };
   if (setupTask) return { ok: false, error: "请等待首次设置完成。" };
   const dir = path.resolve(result.filePaths[0]);
-  if (setupPending() && path.resolve(installLayout.backendDir).toLowerCase() === dir.toLowerCase()) {
+  if (setupPending(dir)) {
     return { ok: false, error: "这个目录的首次设置尚未完成，请先重试准备。" };
   }
   if (!isPallasBotDir(dir)) {
@@ -577,6 +602,100 @@ async function chooseBackendDir() {
   return { ok: true, backendDir: dir, detection: detection?.source ?? null };
 }
 
+function setupDirectoryInfo(dir) {
+  const consolePort = existingConsolePort(dir);
+  return { backendDir: dir, reuseConfig: consolePort !== null, consolePort: consolePort ?? 8088 };
+}
+
+function setupDirectoryInfoSafe(info) {
+  try {
+    return setupDirectoryInfo(info.backendDir);
+  } catch {
+    return info;
+  }
+}
+
+async function chooseSetupBackendDir(event) {
+  if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL) || !setupAllowed() || setupTask) {
+    return { ok: false, error: "当前不能选择后端目录。" };
+  }
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "选择后端安装目录", properties: ["openDirectory", "createDirectory"],
+  });
+  if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+  if (setupTask || !setupAllowed() || !trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) {
+    return { ok: false, error: "首次设置状态已变化，请重试。" };
+  }
+  try {
+    const dir = validateBackendDir(result.filePaths[0], path.dirname(process.execPath), inspectExistingBackend);
+    const info = setupDirectoryInfo(dir);
+    selectedSetupDir = dir;
+    setSetup({ phase: "offer", ...info });
+    return { ok: true, ...info };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
+
+function proxyFetch(proxySession, proxy, url, { headers, signal }) {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const request = net.request({ url, session: proxySession, redirect: "manual" });
+    for (const [key, value] of Object.entries(headers)) request.setHeader(key, value);
+    let incoming;
+    const abort = () => {
+      incoming?.destroy(signal.reason);
+      request.abort();
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    // Electron can close the request side before the response body arrives.
+    const cleanup = () => signal.removeEventListener("abort", abort);
+    request.on("error", error => {
+      cleanup();
+      incoming?.destroy(error);
+      reject(error);
+    });
+    let sent = false;
+    request.on("login", (info, callback) => {
+      if (!info.isProxy || !proxy.username || sent) return callback();
+      sent = true;
+      callback(decodeURIComponent(proxy.username), decodeURIComponent(proxy.password));
+    });
+    request.on("redirect", (_status, _method, target) => {
+      url = target;
+      request.followRedirect();
+    });
+    request.once("response", response => {
+      incoming = response;
+      response.once("close", cleanup);
+      response.once("end", cleanup);
+      response.on("aborted", () => response.destroy(new Error("下载已中断")));
+      const body = Readable.toWeb(response);
+      const status = response.statusCode;
+      resolve({
+        url, status, ok: status >= 200 && status < 300, body, headers: new Headers(response.headers),
+        json: () => new Response(body).json(),
+      });
+    });
+    request.end();
+  });
+}
+
+async function setupFetch(proxySession, proxyUrl) {
+  if (!proxyUrl) return globalThis.fetch;
+  const proxy = new URL(proxyUrl);
+  await proxySession.setProxy({ mode: "fixed_servers", proxyRules: proxy.origin });
+  await proxySession.forceReloadProxyConfig();
+  return (url, options) => proxyFetch(proxySession, proxy, url, options);
+}
+
+function setConsoleUrl(consoleUrl) {
+  config.consoleUrl = consoleUrl;
+  config.origin = new URL(consoleUrl).origin;
+  config.healthUrl = buildHealthUrl(consoleUrl);
+}
+
 function startFirstRun(event, input) {
   if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) {
     return { ok: false, error: "无法从此页面执行首次设置。" };
@@ -584,69 +703,116 @@ function startFirstRun(event, input) {
   if (setupTask || !setupAllowed() || !["offer", "error"].includes(setup?.phase)) {
     return { ok: false, error: "当前不能开始首次设置，请重新检查后端。" };
   }
-  const reuseConfig = Boolean(defaultConfigExists());
+  let options;
   let choice;
+  let info;
   try {
-    // A previous installation may have written a valid configuration before being interrupted.
-    choice = reuseConfig ? { backend: "sqlite" } : validateSetupChoice(input);
+    options = validateSetupOptions(input);
+    const dir = selectedSetupDir || installLayout.backendDir;
+    if (options.backendDir && options.backendDir !== dir) throw new Error("请重新选择后端目录。");
+    const target = validateBackendDir(dir, path.dirname(process.execPath), inspectExistingBackend);
+    if (selectedSetupDir && target !== selectedSetupDir) throw new Error("后端目录已变化，请重新选择。");
+    info = setupDirectoryInfo(dir);
+    if (info.reuseConfig) options.consolePort = info.consolePort;
+    choice = info.reuseConfig ? { backend: "sqlite" } : { ...validateSetupChoice(input), superusers: options.superusers };
   } catch (error) {
     return { ok: false, error: error.message };
   }
 
-  ++loadGeneration; // Pause normal backend detection/start while setup changes local files.
+  ++loadGeneration;
   trayMenuDirty = true;
+  setupAbortController = new AbortController();
+  setSetup(setupStatus("running", "connection", info.reuseConfig));
+  setupTask = performSetup(info, choice, options, setupAbortController.signal);
+  return setupTask;
+}
+
+async function performSetup(info, choice, options, signal) {
+  const { network, consolePort } = options;
+  const layout = { ...installLayout, backendDir: info.backendDir };
+  const logger = createLogger(layout.logFile);
+  const logLine = line => logger(scrubSetupLog(line, choice, network));
   let stage = "connection";
-  setSetup(setupStatus("running", stage, reuseConfig));
-  setupTask = (async () => {
-    let resume = false;
-    try {
-      if (await checkHealth()) {
-        resume = true;
-        setSetup(null);
-        return { ok: true };
-      }
-      if (quitting) return { ok: false, error: "桌面应用正在退出。" };
-      const logger = createLogger(installLayout.logFile);
-      const pendingPath = path.join(installLayout.baseDir, ".desktop-setup-pending");
-      fs.mkdirSync(installLayout.baseDir, { recursive: true });
-      fs.writeFileSync(pendingPath, "", { flag: "a" });
-      const result = await runInstall({
-        layout: installLayout,
-        dbChoice: choice,
-        log: (line) => logger(scrubSetupLog(line, choice)),
-        onStage: (next) => {
-          stage = next;
-          setSetup(setupStatus("running", stage, reuseConfig));
-        },
-      });
-      fs.rmSync(pendingPath, { force: true });
-      config.backendCwd = result.backendDir;
-      config.backendCommand = result.uvPath;
-      config.backendArgs = [...result.manifest.args];
-      setupBackendManager();
-      detection = { source: "managed-install", backendDir: result.backendDir };
-      detectionAttempted = true;
+  let resume = false;
+  let proxySession;
+  try {
+    const state = await checkSetupPort(consolePort, signal);
+    checkCancelled(signal);
+    if (state === "pallas") {
+      setConsoleUrl(`http://127.0.0.1:${consolePort}/pallas/`);
       resume = true;
       setSetup(null);
       return { ok: true };
-    } catch (error) {
-      createLogger(installLayout.logFile)(scrubSetupLog(error?.message || error, choice));
-      const failure = setupStatus("error", stage, Boolean(defaultConfigExists()), error?.code);
-      setSetup(failure);
-      return { ok: false, error: failure.error };
-    } finally {
-      setupTask = null;
-      trayMenuDirty = true;
-      sendStatus();
-      if (resume) void ensureConsole({ force: true });
     }
-  })();
-  return setupTask;
+    if (state === "occupied") throw Object.assign(new Error("端口已占用"), { code: "PORT_OCCUPIED" });
+    if (quitting) return { ok: false, error: "桌面应用正在退出。" };
+    if (network.proxyUrl) proxySession = session.fromPartition("setup-proxy", { cache: false });
+    const fetchImpl = await setupFetch(proxySession, network.proxyUrl);
+    checkCancelled(signal);
+    const pendingPath = path.join(layout.baseDir, ".desktop-setup-pending");
+    fs.mkdirSync(layout.baseDir, { recursive: true });
+    fs.writeFileSync(pendingPath, layout.backendDir);
+    const result = await runInstall({
+      layout, dbChoice: choice, network, consolePort, signal, fetchImpl, log: logLine,
+      onStage(next) {
+        stage = next;
+        setSetup(setupStatus("running", stage, info.reuseConfig));
+      },
+      onProgress(progress) {
+        const detail = scrubSetupLog(progress.detail || "", choice, network);
+        setSetup(setupStatus("running", stage, info.reuseConfig, null, { ...progress, detail }));
+      },
+    });
+    fs.rmSync(pendingPath, { force: true });
+    setConsoleUrl(result.settings.consoleUrl);
+    config.backendCwd = result.backendDir;
+    config.backendCommand = result.uvPath;
+    config.backendArgs = [...result.manifest.args];
+    setupBackendManager();
+    detection = { source: "managed-install", backendDir: result.backendDir };
+    detectionAttempted = true;
+    resume = true;
+    setSetup(null);
+    return { ok: true };
+  } catch (error) {
+    logLine(error?.message || error);
+    const code = signal.aborted ? "SETUP_CANCELLED" : error?.code;
+    const failure = setupStatus("error", stage, info.reuseConfig, code);
+    const current = setupDirectoryInfoSafe(info);
+    if (current.reuseConfig && code === "PORT_OCCUPIED") failure.error = "已有配置的控制台端口被占用。请先释放端口或修改后端配置。";
+    setSetup({ ...failure, ...current, consolePort: current.reuseConfig ? current.consolePort : consolePort });
+    return { ok: false, error: failure.error };
+  } finally {
+    if (proxySession) {
+      await proxySession.closeAllConnections().catch(() => {});
+      await proxySession.clearAuthCache().catch(() => {});
+      await proxySession.setProxy({ mode: "direct" }).catch(() => {});
+    }
+    setupAbortController = null;
+    setupTask = null;
+    trayMenuDirty = true;
+    sendStatus();
+    if (resume) void ensureConsole({ force: true });
+  }
 }
 
 function registerIpcHandlers() {
   ipcMain.handle("desktop:get-status", () => buildStatus());
   ipcMain.handle("desktop:setup-local", startFirstRun);
+  ipcMain.handle("desktop:choose-setup-backend-dir", chooseSetupBackendDir);
+  ipcMain.handle("desktop:cancel-setup", event => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL) || !setupTask) return { ok: false };
+    setupAbortController.abort();
+    return { ok: true };
+  });
+  ipcMain.handle("desktop:check-setup-port", async (event, port) => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL) || !setupAllowed() || setupTask) return { ok: false };
+    try {
+      return { ok: true, state: await checkSetupPort(port) };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
   ipcMain.handle("desktop:retry", () => {
     detectionAttempted = false;
     void ensureConsole({ force: true });

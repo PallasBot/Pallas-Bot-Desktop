@@ -1,10 +1,11 @@
 "use strict";
 
+const { scrubSetupLog, validateConsolePort } = require("../lib/first-run.cjs");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 
@@ -123,12 +124,63 @@ function assertSafeUrl(url) {
   return parsed;
 }
 
-async function fetchJson(url, { fetchImpl = globalThis.fetch, headers = {} } = {}) {
-  const response = await fetchImpl(url, {
-    headers: { "User-Agent": USER_AGENT, Accept: "application/vnd.github+json", ...headers },
-    redirect: "follow",
-    signal: AbortSignal.timeout(30000),
-  });
+function rewriteDownloadUrl(url, githubMirror = "") {
+  const mirror = String(githubMirror || "").trim();
+  if (!mirror) return url;
+  assertSafeUrl(mirror);
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  if (parsed.hostname.toLowerCase() !== "github.com") return url;
+  const prefix = mirror.endsWith("/") ? mirror : `${mirror}/`;
+  return `${prefix}${url}`;
+}
+
+function buildNetworkEnv(network = {}, baseEnv = process.env) {
+  const next = { ...baseEnv };
+  if (network?.pypiIndex) {
+    next.UV_DEFAULT_INDEX = network.pypiIndex;
+  }
+  if (network?.githubMirror) {
+    next.UV_PYTHON_INSTALL_MIRROR = rewriteDownloadUrl("https://github.com/astral-sh/python-build-standalone/releases/download", network.githubMirror);
+  }
+  if (network?.proxyUrl) {
+    next.HTTP_PROXY = network.proxyUrl;
+    next.HTTPS_PROXY = network.proxyUrl;
+    next.http_proxy = network.proxyUrl;
+    next.https_proxy = network.proxyUrl;
+  }
+  return next;
+}
+
+function checkCancelled(signal) {
+  if (signal?.aborted) {
+    throw installFailure("SETUP_CANCELLED", "已取消安装准备");
+  }
+}
+
+function combineSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeout;
+  return AbortSignal.any([signal, timeout]);
+}
+
+async function fetchJson(url, { fetchImpl = globalThis.fetch, headers = {}, signal } = {}) {
+  checkCancelled(signal);
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      headers: { "User-Agent": USER_AGENT, Accept: "application/vnd.github+json", ...headers },
+      redirect: "follow",
+      signal: combineSignal(signal, 30000),
+    });
+  } catch (error) {
+    checkCancelled(signal);
+    throw error;
+  }
   if (!response.ok) {
     throw new Error(`请求失败 HTTP ${response.status}：${url}`);
   }
@@ -155,15 +207,19 @@ async function resolvePallasRelease({
   githubBase = "https://github.com",
   fetchImpl = globalThis.fetch,
   log = () => {},
+  signal,
+  network,
 } = {}) {
+  checkCancelled(signal);
   const tag = normalizeTag(version);
   let release = null;
   try {
     const url = tag
       ? `${apiBase}/repos/${PALLAS_REPO}/releases/tags/${encodeURIComponent(tag)}`
       : `${apiBase}/repos/${PALLAS_REPO}/releases/latest`;
-    release = await fetchJson(url, { fetchImpl });
+    release = await fetchJson(url, { fetchImpl, signal });
   } catch (error) {
+    checkCancelled(signal);
     log(`读取 GitHub Release 元数据失败，将尝试直接下载：${error.message}`);
   }
   if (release) {
@@ -174,17 +230,23 @@ async function resolvePallasRelease({
     }
     return {
       tag: String(release.tag_name || tag),
-      url: String(asset.browser_download_url),
+      url: rewriteDownloadUrl(String(asset.browser_download_url), network?.githubMirror),
       sha256: String(sha256 || assetSha256(asset)).toLowerCase(),
     };
   }
   let resolvedTag = tag;
   if (!resolvedTag) {
-    const response = await fetchImpl(`${githubBase}/${PALLAS_REPO}/releases/latest`, {
-      headers: { "User-Agent": USER_AGENT },
-      redirect: "follow",
-      signal: AbortSignal.timeout(30000),
-    });
+    let response;
+    try {
+      response = await fetchImpl(`${githubBase}/${PALLAS_REPO}/releases/latest`, {
+        headers: { "User-Agent": USER_AGENT },
+        redirect: "follow",
+        signal: combineSignal(signal, 30000),
+      });
+    } catch (error) {
+      checkCancelled(signal);
+      throw error;
+    }
     if (!response.ok) {
       throw new Error(`无法获取最新 Pallas-Bot Release：HTTP ${response.status}`);
     }
@@ -194,7 +256,7 @@ async function resolvePallasRelease({
   }
   return {
     tag: resolvedTag,
-    url: `${githubBase}/${PALLAS_REPO}/releases/download/${encodeURIComponent(resolvedTag)}/pallas-bot-${encodeURIComponent(resolvedTag)}.tar.gz`,
+    url: rewriteDownloadUrl(`${githubBase}/${PALLAS_REPO}/releases/download/${encodeURIComponent(resolvedTag)}/pallas-bot-${encodeURIComponent(resolvedTag)}.tar.gz`, network?.githubMirror),
     sha256: String(sha256 || "").toLowerCase(),
   };
 }
@@ -233,7 +295,10 @@ async function resolveUvRelease({
   githubBase = "https://github.com",
   fetchImpl = globalThis.fetch,
   log = () => {},
+  signal,
+  network,
 } = {}) {
+  checkCancelled(signal);
   const { assetName } = uvAssetFor(platform, arch);
   const tag = String(version || "").trim();
   let release = null;
@@ -241,8 +306,9 @@ async function resolveUvRelease({
     const url = tag
       ? `${apiBase}/repos/${UV_REPO}/releases/tags/${encodeURIComponent(tag)}`
       : `${apiBase}/repos/${UV_REPO}/releases/latest`;
-    release = await fetchJson(url, { fetchImpl });
+    release = await fetchJson(url, { fetchImpl, signal });
   } catch (error) {
+    checkCancelled(signal);
     log(`读取 uv Release 元数据失败，将尝试直接下载：${error.message}`);
   }
   if (release) {
@@ -250,7 +316,7 @@ async function resolveUvRelease({
     const asset = assets.find((item) => String(item.name || "") === assetName);
     if (asset?.browser_download_url) {
       return {
-        url: String(asset.browser_download_url),
+        url: rewriteDownloadUrl(String(asset.browser_download_url), network?.githubMirror),
         sha256: assetSha256(asset),
       };
     }
@@ -261,7 +327,7 @@ async function resolveUvRelease({
   const url = tag
     ? `${githubBase}/${UV_REPO}/releases/download/${encodeURIComponent(tag)}/${assetName}`
     : `${githubBase}/${UV_REPO}/releases/latest/download/${assetName}`;
-  return { url, sha256: "" };
+  return { url: rewriteDownloadUrl(url, network?.githubMirror), sha256: "" };
 }
 
 async function sha256File(filePath) {
@@ -270,14 +336,15 @@ async function sha256File(filePath) {
   return hash.digest("hex");
 }
 
-async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, log = () => {} } = {}) {
+async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, log = () => {}, signal, onProgress } = {}) {
+  checkCancelled(signal);
   assertSafeUrl(url);
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   try {
     const response = await fetchImpl(url, {
       headers: { "User-Agent": USER_AGENT },
       redirect: "follow",
-      signal: AbortSignal.timeout(180000),
+      signal: combineSignal(signal, 180000),
     });
     if (!response.ok) {
       throw new Error(`下载失败 HTTP ${response.status}：${url}`);
@@ -286,8 +353,25 @@ async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, log =
     const total = Number(response.headers?.get?.("content-length") || 0);
     let received = 0;
     let nextReport = 25;
+    let lastProgressAt = 0;
+    const label = path.basename(destPath);
+    const reportProgress = (force = false) => {
+      if (!onProgress) return;
+      const now = Date.now();
+      const percent = total > 0 ? Math.min(100, Math.floor((received / total) * 100)) : undefined;
+      if (!force && now - lastProgressAt < 200) return;
+      lastProgressAt = now;
+      const mb = (received / (1024 * 1024)).toFixed(1);
+      const totalMb = total > 0 ? (total / (1024 * 1024)).toFixed(1) : "";
+      const detail = total > 0 ? `${label} · ${percent}%（${mb} / ${totalMb} MB）` : `${label} · 已下载 ${mb} MB`;
+      onProgress({ percent, received, total, detail });
+    };
     const stream = new TransformStream({
       transform(chunk, controller) {
+        if (signal?.aborted) {
+          controller.error(installFailure("SETUP_CANCELLED", "已取消下载"));
+          return;
+        }
         received += chunk.byteLength;
         if (total > 0) {
           const percent = Math.floor((received / total) * 100);
@@ -296,24 +380,52 @@ async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, log =
             nextReport = Math.min(100, percent + 25);
           }
         }
+        reportProgress(false);
         controller.enqueue(chunk);
       },
     });
     const file = fs.createWriteStream(destPath);
-    await pipeline(Readable.fromWeb(response.body.pipeThrough(stream)), file);
+    await pipeline(Readable.fromWeb(response.body.pipeThrough(stream)), file, signal ? { signal } : {});
     if (total > 0 && received !== total) {
       throw new Error(`下载不完整：期望 ${total} 字节，实际 ${received} 字节`);
     }
-    log(`下载完成：${path.basename(destPath)}（${received} 字节）`);
+    reportProgress(true);
+    checkCancelled(signal);
+    log(`下载完成：${label}（${received} 字节）`);
     return destPath;
   } catch (error) {
     fs.rmSync(destPath, { force: true });
+    checkCancelled(signal);
     throw error;
   }
 }
 
-function runProcess(command, args = [], { cwd, env, log, streamOutput = false } = {}) {
+function killChildTree(child, platform = process.platform) {
+  if (!child || child.exitCode !== null) return;
+  if (platform === "win32" && Number.isInteger(child.pid) && child.pid > 0) {
+    try {
+      execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 5000 }, error => {
+        if (error && child.exitCode === null) child.kill("SIGKILL");
+      });
+      return;
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    if (platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL");
+    else child.kill("SIGKILL");
+  } catch {
+    /* ignore */
+  }
+}
+
+function runProcess(command, args = [], { cwd, env, log, streamOutput = false, signal, onLine, platform = process.platform } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(installFailure("SETUP_CANCELLED", "已取消安装准备"));
+      return;
+    }
     let settled = false;
     let output = "";
     let pendingLine = "";
@@ -322,6 +434,7 @@ function runProcess(command, args = [], { cwd, env, log, streamOutput = false } 
       output += `${line}\n`;
       if (output.length > 16000) output = output.slice(-16000);
       if (streamOutput && log) log(line);
+      if (onLine) onLine(line);
     };
     const collect = (chunk) => {
       pendingLine += chunk.toString("utf8");
@@ -335,27 +448,39 @@ function runProcess(command, args = [], { cwd, env, log, streamOutput = false } 
         cwd: cwd || undefined,
         env: env ? { ...process.env, ...env } : process.env,
         windowsHide: true,
+        detached: platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (error) {
       reject(new Error(`无法启动 ${command}：${error?.message || error}`));
       return;
     }
+    const onAbort = () => {
+      if (!settled) killChildTree(child, platform);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
     child.stdout?.on("data", collect);
     child.stderr?.on("data", collect);
     child.on("error", (error) => {
+      cleanup();
       if (settled) return;
       settled = true;
       reject(new Error(`无法启动 ${command}：${error?.message || error}`));
     });
-    child.on("close", (code, signal) => {
+    child.on("close", (code, signalName) => {
+      cleanup();
       if (settled) return;
       settled = true;
       if (pendingLine) emitLine(pendingLine);
-      if (code === 0) {
+      if (signal?.aborted) {
+        reject(installFailure("SETUP_CANCELLED", "已取消安装准备"));
+      } else if (code === 0) {
         resolve({ code: 0, output });
       } else {
-        const reason = signal ? `signal ${signal}` : `exit ${code}`;
+        const reason = signalName ? `signal ${signalName}` : `exit ${code}`;
         const tail = output.trim().slice(-1500);
         reject(new Error(`命令失败（${reason}）：${command} ${args.join(" ")}${tail ? `\n${tail}` : ""}`));
       }
@@ -406,7 +531,8 @@ async function extractArchive(archive, destDir, { platform = process.platform, r
     if (platform === "win32") {
       try {
         await run("tar", ["-xf", archive, "-C", destDir]);
-      } catch {
+      } catch (error) {
+        if (error.code === "SETUP_CANCELLED") throw error;
         const quote = (value) => String(value).replace(/'/g, "''");
         await run("powershell.exe", [
           "-NoProfile",
@@ -455,7 +581,9 @@ async function ensureUv({
   layout,
   platform,
   arch,
-  env = process.env,
+  network,
+  signal,
+  onProgress,
   version = "",
   apiBase,
   githubBase,
@@ -463,6 +591,7 @@ async function ensureUv({
   log,
   runProcess: run = runProcess,
 }) {
+  checkCancelled(signal);
   const existing = findUvBinary(layout.uvDir, platform);
   if (existing) {
     log(`复用已安装的 uv：${existing}`);
@@ -476,6 +605,8 @@ async function ensureUv({
     githubBase,
     fetchImpl,
     log,
+    network,
+    signal,
   });
   const { binaryName } = uvAssetFor(platform, arch);
   const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
@@ -485,10 +616,13 @@ async function ensureUv({
     const archiveName = path.posix.basename(new URL(info.url).pathname) || "uv-archive";
     const archivePath = path.join(stagingDir, archiveName);
     log(`正在下载 uv：${info.url}`);
-    await downloadFile(info.url, archivePath, { fetchImpl, log });
+    await downloadFile(info.url, archivePath, { fetchImpl, log, signal, onProgress });
     await verifyDigest(archivePath, info.sha256, { log });
     const extractDir = path.join(stagingDir, "extract");
-    await extractArchive(archivePath, extractDir, { platform, runProcess: run });
+    await extractArchive(archivePath, extractDir, {
+      platform, runProcess: (cmd, args) => run(cmd, args, { signal }),
+    });
+    checkCancelled(signal);
     const binaryPath = findFileByBasename(extractDir, binaryName, 3);
     if (!binaryPath) {
       throw new Error(`uv 压缩包中未找到可执行文件 ${binaryName}`);
@@ -576,9 +710,9 @@ function minimalPallasConfig(choice = { backend: "sqlite" }) {
     "# 由 Pallas-Bot 桌面应用生成的配置；接入协议端后请按需修改 superusers 等配置。",
     "[bootstrap]",
     'host = "127.0.0.1"',
-    "port = 8088",
+    `port = ${validateConsolePort(choice.consolePort)}`,
     `db_backend = ${tomlString(backend)}`,
-    "superusers = []",
+    `superusers = [${(choice.superusers || []).map(tomlString).join(", ")}]`,
   ];
   if (backend === "postgresql") {
     lines.push(
@@ -630,7 +764,7 @@ function writeJsonFile(filePath, data) {
   }
 }
 
-function writeSettingsFile(settingsPath, { uvPath, backendDir, log }) {
+function writeSettingsFile(settingsPath, { uvPath, backendDir, consolePort, log }) {
   const current = readJsonFile(settingsPath);
   if (current.invalid) {
     const backup = `${settingsPath}.invalid-${Date.now()}`;
@@ -642,7 +776,9 @@ function writeSettingsFile(settingsPath, { uvPath, backendDir, log }) {
     }
   }
   const next = { ...current.data };
-  if (!next.consoleUrl) next.consoleUrl = DEFAULT_CONSOLE_URL;
+  if (consolePort !== undefined || !next.consoleUrl) {
+    next.consoleUrl = consolePort && consolePort !== 8088 ? `http://127.0.0.1:${consolePort}/pallas/` : DEFAULT_CONSOLE_URL;
+  }
   if (!next.backendCommand) next.backendCommand = uvPath;
   if (!Array.isArray(next.backendArgs) || next.backendArgs.length === 0) {
     next.backendArgs = [...DEFAULT_BACKEND_ARGS];
@@ -666,14 +802,32 @@ function writeManifestFile(manifestPath, { uvPath, backendDir, log }) {
   return manifest;
 }
 
-async function syncProjectWithUv(uvPath, backendDir, { env = process.env, log = () => {}, runProcess: run = runProcess } = {}) {
+async function syncProjectWithUv(uvPath, backendDir, options = {}) {
+  const { env, log = () => {}, runProcess: run = runProcess, network, signal, onProgress } = options;
+  checkCancelled(signal);
   log("正在安装 Python 3.12 与项目依赖（首次安装需要联网，可能需要几分钟）...");
+  let lastReport = 0;
+  let pending = "";
+  function report() {
+    if (!pending || !onProgress) return;
+    onProgress({ detail: pending });
+    lastReport = Date.now();
+    pending = "";
+  }
   await run(uvPath, ["sync", "--extra", "perf"], {
     cwd: backendDir,
-    env,
-    log,
+    env: buildNetworkEnv(network, env),
+    signal,
+    log: line => log(scrubSetupLog(line, null, network)),
     streamOutput: true,
+    onLine(line) {
+      if (!/^\s*(Using|Creating|Download|Install|Prepar|Resolved|Built|Building|Audited|Updated)/i.test(line)) return;
+      pending = scrubSetupLog(line.trim(), null, network);
+      if (Date.now() - lastReport >= 250) report();
+    },
   });
+  checkCancelled(signal);
+  report();
   log("Python 依赖安装完成");
 }
 
@@ -698,6 +852,32 @@ async function prepareWindowsSecrets(root, run, log) {
   log("已限制后端目录仅当前 Windows 用户访问，并适配 v4.8.0 密钥文件写入。");
 }
 
+function pendingSyncDirs(file, baseDir) {
+  if (!fs.existsSync(file)) return new Set();
+  const text = fs.readFileSync(file, "utf8");
+  // Older installers used an empty marker for the default backend.
+  return new Set(text ? JSON.parse(text) : [path.join(baseDir, "backend")]);
+}
+
+async function ensureDependencies(uvPath, layout, reusedExisting, options) {
+  const { signal, syncProject, log } = options;
+  checkCancelled(signal);
+  const { backendDir, baseDir } = layout;
+  const marker = path.join(baseDir, ".dependency-sync-pending");
+  const pending = pendingSyncDirs(marker, baseDir);
+  if (reusedExisting && fs.existsSync(path.join(backendDir, ".venv")) && !pending.has(backendDir)) {
+    log("复用已有的后端依赖环境");
+    return;
+  }
+  pending.add(backendDir);
+  writeJsonFile(marker, [...pending]);
+  await syncProject(uvPath, backendDir, options);
+  checkCancelled(signal);
+  pending.delete(backendDir);
+  if (pending.size) writeJsonFile(marker, [...pending]);
+  else fs.rmSync(marker, { force: true });
+}
+
 async function runInstall(options = {}) {
   const {
     platform = process.platform,
@@ -710,9 +890,14 @@ async function runInstall(options = {}) {
     version = env.PALLAS_BOT_VERSION || "",
     releaseSha256 = env.PALLAS_BOT_SHA256 || "",
     uvVersion = env.PALLAS_UV_VERSION || "",
-    syncProject = options.syncProject || syncProjectWithUv,
-    runProcess: run = options.runProcess || runProcess,
+    syncProject = syncProjectWithUv,
+    runProcess: execute = runProcess,
+    signal, network, onProgress,
   } = options;
+  checkCancelled(signal);
+  const run = (cmd, args, opts) => execute(cmd, args, { ...opts, signal });
+  const requestedPort = options.consolePort ?? options.dbChoice?.consolePort;
+  const consolePort = requestedPort === undefined ? undefined : validateConsolePort(requestedPort);
   const layout = options.layout || resolveLayout({ platform, env, homeDir });
   const log = options.log || createLogger(layout.logFile);
 
@@ -746,6 +931,8 @@ async function runInstall(options = {}) {
     const release = await resolvePallasRelease({
       version,
       sha256: releaseSha256,
+      network,
+      signal,
       apiBase,
       githubBase,
       fetchImpl,
@@ -754,13 +941,13 @@ async function runInstall(options = {}) {
     releaseTag = release.tag;
     log(`准备安装 Pallas-Bot Release [${release.tag}]`);
     const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-    const stagingDir = path.join(layout.baseDir, `.staging-${token}`);
+    const stagingDir = path.join(path.dirname(layout.backendDir), `.staging-${token}`);
     fs.mkdirSync(stagingDir, { recursive: true });
     try {
       const archiveName = path.posix.basename(new URL(release.url).pathname) || `pallas-bot-${release.tag}.tar.gz`;
       const archivePath = path.join(stagingDir, archiveName);
       log(`正在下载部署包：${release.url}`);
-      await downloadFile(release.url, archivePath, { fetchImpl, log });
+      await downloadFile(release.url, archivePath, { fetchImpl, log, signal, onProgress });
       await verifyDigest(archivePath, release.sha256, { log });
       const extractDir = path.join(stagingDir, "extract");
       await extractArchive(archivePath, extractDir, { platform, runProcess: run });
@@ -775,6 +962,7 @@ async function runInstall(options = {}) {
         );
       }
       if (platform === "win32") await prepareWindowsSecrets(root, run, log);
+      checkCancelled(signal);
       findEmptyDirSafe(layout.backendDir);
       fs.renameSync(root, layout.backendDir);
       log(`已解压部署包到：${layout.backendDir}`);
@@ -789,7 +977,7 @@ async function runInstall(options = {}) {
     layout,
     platform,
     arch,
-    env,
+    network, signal, onProgress,
     version: uvVersion,
     apiBase,
     githubBase,
@@ -798,25 +986,17 @@ async function runInstall(options = {}) {
     runProcess: run,
   });
 
-  const syncPending = path.join(layout.baseDir, ".dependency-sync-pending");
   onStage("dependencies");
-  const needsSync = !reusedExisting
-    || !fs.existsSync(path.join(layout.backendDir, ".venv"))
-    || fs.existsSync(syncPending);
-  if (needsSync) {
-    // uv can create .venv before a failed sync. Keep a retry marker until it finishes.
-    fs.writeFileSync(syncPending, "");
-    await syncProject(uvPath, layout.backendDir, { env, log, runProcess: run });
-    fs.rmSync(syncPending, { force: true });
-  } else {
-    log("复用已有的后端依赖环境");
-  }
+  await ensureDependencies(uvPath, layout, reusedExisting, {
+    env, log, runProcess: run, network, signal, onProgress, syncProject,
+  });
 
   onStage("configure");
+  checkCancelled(signal);
   if (dbChoice) {
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     try {
-      fs.writeFileSync(configPath, minimalPallasConfig(dbChoice), { encoding: "utf8", flag: "wx", mode: 0o600 });
+      fs.writeFileSync(configPath, minimalPallasConfig({ ...dbChoice, consolePort }), { encoding: "utf8", flag: "wx", mode: 0o600 });
       log(`已生成 ${dbChoice.backend} 配置：${configPath}`);
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
@@ -825,6 +1005,7 @@ async function runInstall(options = {}) {
   }
   const manifest = writeManifestFile(layout.manifestPath, { uvPath, backendDir: layout.backendDir, log });
   const settings = writeSettingsFile(layout.settingsPath, {
+    consolePort,
     uvPath,
     backendDir: layout.backendDir,
     log,
@@ -874,6 +1055,12 @@ module.exports = {
   PALLAS_REPO,
   UV_REPO,
   assetSha256,
+  buildNetworkEnv,
+  checkCancelled,
+  combineSignal,
+  killChildTree,
+  rewriteDownloadUrl,
+  syncProjectWithUv,
   createLogger,
   downloadFile,
   ensureUv,
@@ -887,6 +1074,7 @@ module.exports = {
   minimalPallasConfig,
   normalizeDbBackend,
   normalizeTag,
+  pendingSyncDirs,
   readDbChoice,
   resolveLayout,
   resolvePallasRelease,

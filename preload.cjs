@@ -22,6 +22,9 @@ const host = {
 
 // Setup credentials are only accepted from the packaged local loading page.
 if (process.isMainFrame && location.protocol === "file:" && location.pathname.endsWith("/loading.html")) {
+  host.cancelSetup = () => ipcRenderer.invoke("desktop:cancel-setup");
+  host.chooseSetupBackendDir = () => ipcRenderer.invoke("desktop:choose-setup-backend-dir");
+  host.checkSetupPort = (port) => ipcRenderer.invoke("desktop:check-setup-port", port);
   host.setupLocal = (choice) => ipcRenderer.invoke("desktop:setup-local", choice);
 }
 

@@ -690,3 +690,107 @@ test("runProcess streams output and reports nonzero exits", async () => {
     (error) => /exit 3/.test(error.message) && /boom/.test(error.message),
   );
 });
+
+test("mirror rewrites only GitHub assets and uv receives private network settings", async () => {
+  const network = { githubMirror: "https://mirror.test", pypiIndex: "https://index.test/simple", proxyUrl: "http://u:secret@localhost:7890" };
+  assert.equal(bootstrap.rewriteDownloadUrl("https://other.test/file", network.githubMirror), "https://other.test/file");
+  const fetchImpl = async () => { throw new Error("offline"); };
+  for (const release of [await bootstrap.resolvePallasRelease({ version: "1", fetchImpl, network }),
+    await bootstrap.resolveUvRelease({ platform: "linux", arch: "x64", fetchImpl, network })]) {
+    assert.ok(release.url.startsWith("https://mirror.test/https://github.com/"));
+  }
+  const env = bootstrap.buildNetworkEnv(network, { KEEP: "yes" });
+  assert.equal(env.KEEP, "yes");
+  assert.equal(env.UV_DEFAULT_INDEX, network.pypiIndex);
+  assert.equal(env.HTTPS_PROXY, network.proxyUrl);
+  const progress = [];
+  await bootstrap.syncProjectWithUv("uv", ".", { network, onProgress: p => progress.push(p),
+    runProcess: async (_, args, opts) => {
+      assert.equal(opts.env.http_proxy, network.proxyUrl);
+      opts.onLine("Downloading " + network.proxyUrl);
+    } });
+  assert.match(progress[0].detail, /Downloading/);
+  assert.doesNotMatch(progress[0].detail, /secret/);
+});
+
+test("cancelling downloads removes staged files and cancelling processes waits for exit", async (t) => {
+  const home = makeTemp(t, "cancel-");
+  const layout = bootstrap.resolveLayout({ platform: "linux", homeDir: home, env: {} });
+  const controller = new AbortController();
+  const fetchImpl = async url => url.includes("/repos/") ? Response.json({
+    assets: [{ name: "pallas-bot-test.tar.gz", browser_download_url: "https://github.com/a/test.tar.gz" }],
+  }) : new Response("partial");
+  await assert.rejects(bootstrap.runInstall({ layout, fetchImpl, log: () => {}, signal: controller.signal,
+    onProgress: () => controller.abort() }), { code: "SETUP_CANCELLED" });
+  assert.deepEqual(fs.readdirSync(layout.baseDir), []);
+  const child = new AbortController();
+  let pid;
+  await assert.rejects(bootstrap.runProcess(process.execPath, ["-e", "console.log(process.pid);setInterval(()=>{},1000)"], {
+    signal: child.signal, onLine: line => { pid = Number(line); child.abort(); },
+  }), { code: "SETUP_CANCELLED" });
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("custom install retries cancelled sync, writes port and admins, preserves config on reuse", { skip: !canTar }, async t => {
+  const home = makeTemp(t, "custom-");
+  const server = await startFixtureServer(t, { releaseArchive: createReleaseArchive(home), uvArchive: createUvArchive(home) });
+  const layout = bootstrap.resolveLayout({ platform: "linux", homeDir: home, env: {} });
+  layout.backendDir = path.join(home, "custom");
+  const options = installOptions(home, server.base, { layout, consolePort: 9090,
+    dbChoice: { backend: "sqlite", superusers: ["12345", "67890"] } });
+  const controller = new AbortController();
+  await assert.rejects(bootstrap.runInstall({ ...options, signal: controller.signal, syncProject: async (_, dir) => {
+    fs.mkdirSync(path.join(dir, ".venv"));
+    controller.abort();
+  } }), { code: "SETUP_CANCELLED" });
+  const config = path.join(layout.backendDir, "config", "pallas.toml");
+  assert.ok(!fs.existsSync(config));
+  assert.ok(fs.existsSync(path.join(layout.baseDir, ".dependency-sync-pending")));
+  let synced = false;
+  await bootstrap.runInstall({ ...options, syncProject: async () => { synced = true; } });
+  assert.ok(synced);
+  const toml = fs.readFileSync(config, "utf8");
+  assert.match(toml, /^port = 9090$/m);
+  assert.match(toml, /superusers = \["12345", "67890"\]/);
+  const settings = JSON.parse(fs.readFileSync(layout.settingsPath));
+  assert.equal(settings.consoleUrl, "http://127.0.0.1:9090/pallas/");
+  assert.equal(settings.backendCwd, layout.backendDir);
+  assert.equal(JSON.parse(fs.readFileSync(layout.manifestPath)).installDir, layout.backendDir);
+  await bootstrap.runInstall({ ...options, dbChoice: { backend: "sqlite" } });
+  assert.equal(fs.readFileSync(config, "utf8"), toml);
+});
+
+test("GitHub API assets use the configured prefix without rewriting the API or losing digests", async () => {
+  const network = { githubMirror: "https://mirror.test/prefix/" };
+  const digest = "1".repeat(64);
+  const fetchImpl = async url => {
+    assert.equal(new URL(url).host, "api.github.com");
+    const name = url.includes("astral-sh") ? "uv-x86_64-pc-windows-msvc.zip" : "pallas-bot-1.tar.gz";
+    return Response.json({ assets: [{ name, digest: "sha256:" + digest, browser_download_url: "https://github.com/org/" + name }] });
+  };
+  for (const result of [await bootstrap.resolvePallasRelease({ network, fetchImpl }),
+    await bootstrap.resolveUvRelease({ platform: "win32", arch: "x64", network, fetchImpl })]) {
+    assert.ok(result.url.startsWith(network.githubMirror + "https://github.com/org/"));
+    assert.equal(result.sha256, digest);
+  }
+});
+
+test("cancelled custom sync does not rerun sync in a different healthy backend", async t => {
+  const home = makeTemp(t, "sync-isolation-");
+  const layout = bootstrap.resolveLayout({ platform: "linux", homeDir: home, env: {} });
+  fs.mkdirSync(layout.uvDir, { recursive: true });
+  fs.writeFileSync(path.join(layout.uvDir, "uv"), "");
+  const custom = path.join(home, "custom");
+  for (const dir of [layout.backendDir, custom]) {
+    fs.mkdirSync(path.join(dir, "pallas"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "pyproject.toml"), "");
+    fs.mkdirSync(path.join(dir, "config"));
+    fs.writeFileSync(path.join(dir, "config", "pallas.toml"), "[bootstrap]\n");
+  }
+  fs.mkdirSync(path.join(layout.backendDir, ".venv"));
+  const controller = new AbortController();
+  await assert.rejects(bootstrap.runInstall(installOptions(home, "", {
+    layout: { ...layout, backendDir: custom }, signal: controller.signal, syncProject: async () => controller.abort(),
+  })), { code: "SETUP_CANCELLED" });
+  await bootstrap.runInstall(installOptions(home, "", { layout, syncProject: async () => assert.fail("unexpected sync") }));
+});

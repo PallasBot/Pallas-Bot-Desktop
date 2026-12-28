@@ -65,3 +65,86 @@ test("setup reports the failed step and only exposes known, actionable errors", 
   assert.match(setupStatus("error", "backend", false, "SQLITE_UNSUPPORTED").error, /PostgreSQL/);
   assert.equal(setupStatus("running", "backend", false).error, undefined);
 });
+
+const { validateNetworkOptions, validateSetupOptions, checkSetupPort } = require("../lib/first-run.cjs");
+
+test("setup validates mirrors, proxy credentials and progress", () => {
+  const network = validateNetworkOptions({ mirrorPreset: "tuna", proxyUrl: "http://u:p%40ss@localhost:7890" });
+  assert.match(network.pypiIndex, /tuna/);
+  assert.match(validateNetworkOptions({ mirrorPreset: "aliyun" }).pypiIndex, /aliyun/);
+  assert.equal(scrubSetupLog("p@ss p%40ss", {}, network), "[已隐藏] [已隐藏]");
+  for (const input of [{ mirrorPreset: "custom" }, { githubMirror: "http://example.com" },
+    { proxyUrl: "socks://localhost" }, { proxyUrl: "https://example.com/path" }, { githubMirror: "https://a:b@example.com" }]) {
+    assert.throws(() => validateNetworkOptions(input));
+  }
+  assert.deepEqual(setupStatus("running", "uv", false, null, { percent: 120, detail: " ok " }).progress,
+    { percent: 100, detail: "ok" });
+  assert.match(setupStatus("error", "uv", false, "SETUP_CANCELLED").error, /已取消/);
+});
+
+test("setup validates admin QQ, console port and directory independently of DB port", () => {
+  assert.deepEqual(validateSetupOptions({}).superusers, []);
+  assert.equal(validateSetupOptions({}).consolePort, 8088);
+  for (const superusers of ["12345, 67890\n12345", ["12345", "67890", "12345"]]) {
+    const options = validateSetupOptions({ superusers, consolePort: "8089", backendDir: "/custom" });
+    assert.deepEqual(options.superusers, ["12345", "67890"]);
+    assert.equal(options.consolePort, 8089);
+    assert.equal(options.backendDir, "/custom");
+  }
+  for (const input of [{ superusers: "1234" }, { superusers: "12345x" }, { superusers: [12345] },
+    { superusers: "1234567890123456" }, { consolePort: 65536 }, { consolePort: "1e4" },
+    { consolePort: 0 }, { backendDir: " " }, { backendDir: "a\nb" }]) {
+    assert.throws(() => validateSetupOptions(input));
+  }
+});
+
+test("setup port distinguishes a free port, unrelated HTTP and Pallas health", async (t) => {
+  let payload = { ok: true };
+  const server = require("node:http").createServer((req, res) => {
+    assert.equal(req.url, "/pallas/api/health");
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  assert.equal(await checkSetupPort(port), "occupied");
+  payload.pallas_bot = "4.8.2";
+  assert.equal(await checkSetupPort(port), "pallas");
+  await new Promise(resolve => server.close(resolve));
+  assert.equal(await checkSetupPort(port), "free");
+});
+
+test("setup directory rejects application overlap and unrelated files, reads only bootstrap port", t => {
+  const fs = require("node:fs");
+  const { validateBackendDir, existingConsolePort } = require("../lib/first-run.cjs");
+  const { inspectExistingBackend } = require("../installer/bootstrap.cjs");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "setup-dir-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = path.join(root, "app");
+  const backend = path.join(root, "backend");
+  fs.mkdirSync(app);
+  const validate = dir => validateBackendDir(dir, app, inspectExistingBackend);
+  assert.throws(() => validate(app), /重叠/);
+  assert.throws(() => validate(path.join(app, "bot")), /重叠/);
+  assert.equal(validate(backend), path.join(fs.realpathSync(root), "backend"));
+  fs.mkdirSync(backend);
+  fs.writeFileSync(path.join(backend, "other"), "user data");
+  assert.throws(() => validate(backend), /其他文件/);
+  fs.mkdirSync(path.join(backend, "pallas"));
+  fs.writeFileSync(path.join(backend, "pyproject.toml"), "");
+  assert.equal(validate(backend), fs.realpathSync(backend));
+  assert.equal(existingConsolePort(backend), null);
+  fs.mkdirSync(path.join(backend, "config"));
+  const config = path.join(backend, "config", "pallas.toml");
+  fs.writeFileSync(config, "[bootstrap]\r\nport = 9090 # console\r\n[bootstrap.postgres]\r\nport = 5432\r\n");
+  assert.equal(existingConsolePort(backend), 9090);
+  fs.writeFileSync(config, "[bootstrap]\n[bootstrap.postgres]\nport = 5432\n");
+  assert.equal(existingConsolePort(backend), 8088);
+});
+
+test("non-HTTP listeners are occupied", async t => {
+  const server = require("node:net").createServer(socket => socket.end("not HTTP"));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  assert.equal(await checkSetupPort(server.address().port), "occupied");
+});
