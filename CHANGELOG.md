@@ -1,5 +1,22 @@
 # Pallas-Bot Desktop
 
+## [0.1.0-beta.3](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.3)
+
+### Added
+
+- 加载页支持直接填写自定义控制台地址或端口连接已有后端，首启检测到目标端口已有 Pallas 控制台时按钮自动切换为「直接连接控制台」。
+- 托盘与加载页新增「打开后端日志（目录）」入口，便于直接查看后端启动日志。
+- 自动探测桌面应用所在同目录的已有 Pallas-Bot 安装；安装向导代理支持 `socks5://` / `socks5h://`。
+
+### Fixed
+
+- 默认下载改用 Electron `net.fetch` 自动继承系统代理，并将 180 秒整包硬超时改为 45 秒空闲超时与自动重试；GitHub 加速前缀覆盖最新版本号重定向。
+- 修复全新安装首次启动时前端尚未拉取完成即直接进入 503 页面的问题。
+- 新增 Windows 自定义后端目录路径长度校验，避免深层 `.venv` 路径触发 `MAX_PATH` 加载失败。
+- 修复系统 `PATH` 未安装 `uv` 时选择已有目录直接 `ENOENT` 的问题，自动回退桌面端自带 `uv` 并给出清晰中文提示。
+- 优化托管后端退出与诊断：Windows 优先执行 `uv run pallas stop` 优雅停止，非零退出时自动提取后端启动器异常摘要，连接外部后端时禁用冲突的重启托管按钮。
+- 修复 `pallas.toml` 引号字符串端口解析、旧 `.env` 无效端口回退以及注册表查询 stderr 乱码。
+
 ## [0.1.0-beta.2](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.2)
 
 ### Added
