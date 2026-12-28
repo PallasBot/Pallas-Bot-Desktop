@@ -5,6 +5,7 @@ const {
   BrowserWindow,
   Menu,
   Tray,
+  clipboard,
   dialog,
   ipcMain,
   nativeImage,
@@ -59,6 +60,8 @@ let setupTask = null;
 let setupAbortController = null;
 let selectedSetupDir = "";
 let availableUpdate = null;
+let announcedInitialKeyPath = "";
+let closePromptOpen = false;
 
 function setSetup(next) {
   setup = next;
@@ -227,8 +230,7 @@ async function resolveDetectedBackend({ explicitCwd = config.backendCwd, force =
       pathKey(found.backendDir) === pathKey(installLayout.backendDir)) {
     found = null;
   }
-  if (!found && !setupPending() && defaultConfigExists() && isPallasBotDir(installLayout.backendDir) &&
-      config.autoStartBackend) {
+  if (!found && !setupPending() && defaultConfigExists() && isPallasBotDir(installLayout.backendDir)) {
     const uvPath = findUvBinary(installLayout.uvDir);
     if (uvPath && fs.existsSync(path.join(installLayout.backendDir, ".venv"))) {
       found = { source: "managed-install", backendDir: installLayout.backendDir, backendCommand: uvPath,
@@ -331,7 +333,42 @@ async function showLoadingPage({ force = false } = {}) {
   });
 }
 
-async function ensureConsole({ force = false } = {}) {
+function readInitialLoginKey() {
+  const targetDir = config?.backendCwd || installLayout?.backendDir || "";
+  if (!targetDir) return null;
+  const filePath = path.join(targetDir, "data", "pallas_console", "default_login_password.txt");
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const key = fs.readFileSync(filePath, "utf8").trim();
+    return key ? { key, filePath } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function promptInitialLoginKeyIfNeeded() {
+  if (config?.smokeTest || !mainWindow || mainWindow.isDestroyed()) return;
+  const info = readInitialLoginKey();
+  if (!info || announcedInitialKeyPath === info.filePath) return;
+  announcedInitialKeyPath = info.filePath;
+  trayMenuDirty = true;
+  updateTrayMenu();
+  const res = await dialog.showMessageBox(mainWindow, {
+    type: "info",
+    title: "初始登录密钥",
+    message: "控制台已生成初始登录密钥",
+    detail: `首次登录请使用以下密钥（登录后可在左下角「更换登录密钥」修改）：\n\n${info.key}\n\n也可随时在系统托盘菜单中复制。`,
+    buttons: ["复制密钥并继续", "知道了"],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+  });
+  if (res.response === 0 && clipboard && typeof clipboard.writeText === "function") {
+    clipboard.writeText(info.key);
+  }
+}
+
+async function ensureConsole({ force = false, allowAutoStart = true } = {}) {
   if (setupTask || quitting) return;
   const generation = ++loadGeneration;
   if (force) consoleReady = false;
@@ -353,6 +390,7 @@ async function ensureConsole({ force = false } = {}) {
       await mainWindow?.loadURL(config.consoleUrl).catch((error) => {
         log(`failed to load console: ${error?.message || error}`);
       });
+      void promptInitialLoginKeyIfNeeded();
       return;
     }
 
@@ -371,9 +409,10 @@ async function ensureConsole({ force = false } = {}) {
       setSetup(null);
     }
     if (
+      allowAutoStart &&
       !startedBackend &&
       config.backendCommand &&
-      config.autoStartBackend &&
+      (config.autoStartBackend || config.smokeTest) &&
       backend &&
       !backend.isRunning()
     ) {
@@ -488,9 +527,56 @@ function createWindow() {
   });
 
   mainWindow.on("close", (event) => {
-    if (!quitting && (setupTask || (config?.closeToTray && tray))) {
+    if (quitting) return;
+    if (setupTask) {
       event.preventDefault();
       if (config?.closeToTray && tray) mainWindow?.hide();
+      return;
+    }
+    if (!tray || config?.disableTray) return;
+    if (!config?.closeActionConfirmed) {
+      event.preventDefault();
+      if (closePromptOpen) return;
+      closePromptOpen = true;
+      void dialog.showMessageBox(mainWindow, {
+        type: "question",
+        title: "关闭 Pallas-Bot",
+        message: "关闭窗口时要最小化到系统托盘，还是直接退出？",
+        detail: "最小化到托盘后，Bot 将继续在后台运行；直接退出会同时停止由桌面应用启动的托管后端。",
+        buttons: ["最小化到托盘", "直接退出", "取消"],
+        defaultId: 0,
+        cancelId: 2,
+        checkboxLabel: "记住我的选择（以后可在托盘菜单修改）",
+        checkboxChecked: true,
+        noLink: true,
+      }).then(({ response, checkboxChecked }) => {
+        closePromptOpen = false;
+        if (response === 2) return;
+        const minimize = response === 0;
+        if (checkboxChecked) {
+          try {
+            updateSettingsFile(config.settingsPath, { closeToTray: minimize, closeActionConfirmed: true });
+            config.closeToTray = minimize;
+            config.closeActionConfirmed = true;
+            updateTrayMenu();
+          } catch (error) {
+            log(`save close action failed: ${error?.message || error}`);
+          }
+        }
+        if (minimize) {
+          mainWindow?.hide();
+        } else {
+          quitting = true;
+          app.quit();
+        }
+      }).catch(() => {
+        closePromptOpen = false;
+      });
+      return;
+    }
+    if (config?.closeToTray) {
+      event.preventDefault();
+      mainWindow?.hide();
     }
   });
 
@@ -566,12 +652,21 @@ function updateTrayMenu() {
     /* unavailable directory */
   }
   const update = availableUpdate;
+  const initialKey = readInitialLoginKey();
   const contextMenu = Menu.buildFromTemplate([
     ...(update?.hasUpdate ? [
       { label: `发现新版本 ${update.tag}（前往下载）`, click: () => openExternalUrl(update.url) },
       { type: "separator" },
     ] : []),
     { label: "显示 Pallas-Bot", click: () => showMainWindow() },
+    ...(initialKey ? [{
+      label: "复制初始登录密钥",
+      click: () => {
+        if (clipboard && typeof clipboard.writeText === "function") {
+          clipboard.writeText(initialKey.key);
+        }
+      },
+    }] : []),
     {
       label: "重新加载控制台",
       click: () => {
@@ -623,6 +718,12 @@ function updateTrayMenu() {
       },
     },
     { type: "separator" },
+    {
+      label: "启动应用时自动启动后端",
+      type: "checkbox",
+      checked: Boolean(config?.autoStartBackend),
+      click: (menuItem) => setTraySetting("autoStartBackend", menuItem),
+    },
     {
       label: "关闭窗口时最小化到托盘",
       type: "checkbox",
@@ -710,6 +811,29 @@ function configureApplicationMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+async function startBackend() {
+  if (quitting || shutdownInProgress) return { ok: false, error: "桌面应用正在退出。" };
+  if (setupTask) return { ok: false, error: "请等待首次设置完成。" };
+  if (!config?.backendCommand) {
+    await resolveDetectedBackend({ force: true });
+  }
+  if (!backend || !config?.backendCommand) {
+    return { ok: false, error: "未找到本地 Pallas-Bot 安装目录，请先选择安装目录" };
+  }
+  if (backend.isRunning()) {
+    void ensureConsole({ force: true });
+    return { ok: true };
+  }
+  log("starting managed backend on user request");
+  consoleReady = false;
+  await showLoadingPage({ force: true });
+  const status = backend.start();
+  sendStatus();
+  if (status.lastError || !status.running) return { ok: false, error: status.lastError || "后端未启动。" };
+  void ensureConsole({ force: true });
+  return { ok: true };
+}
+
 async function restartBackend() {
   if (quitting || shutdownInProgress) return { ok: false, error: "桌面应用正在退出。" };
   if (setupTask) return { ok: false, error: "请等待首次设置完成。" };
@@ -786,7 +910,7 @@ async function chooseBackendDir() {
   consoleReady = false;
   await showLoadingPage({ force: true });
   sendStatus();
-  void ensureConsole({ force: true });
+  void ensureConsole({ force: true, allowAutoStart: false });
   return { ok: true, backendDir: dir, detection: detection?.source ?? null };
 }
 
@@ -825,10 +949,12 @@ async function chooseSetupBackendDir(event) {
   }
 }
 
-function proxyFetch(proxySession, proxy, url, { headers, signal }) {
+function electronRequestFetch(reqSession, proxy, url, { headers = {}, signal } = {}) {
   return new Promise((resolve, reject) => {
-    signal.throwIfAborted();
-    const request = net.request({ url, session: proxySession, redirect: "manual" });
+    signal?.throwIfAborted?.();
+    const requestOptions = { url, redirect: "manual" };
+    if (reqSession) requestOptions.session = reqSession;
+    const request = net.request(requestOptions);
     for (const [key, value] of Object.entries(headers)) request.setHeader(key, value);
     let incoming;
     const abort = () => {
@@ -836,9 +962,9 @@ function proxyFetch(proxySession, proxy, url, { headers, signal }) {
       request.abort();
       reject(signal.reason);
     };
-    signal.addEventListener("abort", abort, { once: true });
+    signal?.addEventListener?.("abort", abort, { once: true });
     // Electron can close the request side before the response body arrives.
-    const cleanup = () => signal.removeEventListener("abort", abort);
+    const cleanup = () => signal?.removeEventListener?.("abort", abort);
     request.on("error", error => {
       cleanup();
       incoming?.destroy(error);
@@ -846,7 +972,7 @@ function proxyFetch(proxySession, proxy, url, { headers, signal }) {
     });
     let sent = false;
     request.on("login", (info, callback) => {
-      if (!info.isProxy || !proxy.username || sent) return callback();
+      if (!info.isProxy || !proxy?.username || sent) return callback();
       sent = true;
       callback(decodeURIComponent(proxy.username), decodeURIComponent(proxy.password));
     });
@@ -872,8 +998,8 @@ function proxyFetch(proxySession, proxy, url, { headers, signal }) {
 
 async function setupFetch(proxySession, proxyUrl) {
   if (!proxyUrl) {
-    if (net && typeof net.fetch === "function") {
-      return (url, options) => net.fetch(url, options);
+    if (net && typeof net.request === "function") {
+      return (url, options) => electronRequestFetch(null, null, url, options);
     }
     return globalThis.fetch;
   }
@@ -883,7 +1009,7 @@ async function setupFetch(proxySession, proxyUrl) {
     : proxy.origin;
   await proxySession.setProxy({ mode: "fixed_servers", proxyRules });
   await proxySession.forceReloadProxyConfig();
-  return (url, options) => proxyFetch(proxySession, proxy, url, options);
+  return (url, options) => electronRequestFetch(proxySession, proxy, url, options);
 }
 
 function setConsoleUrl(consoleUrl) {
@@ -998,8 +1124,9 @@ async function performSetup(info, choice, options, signal) {
     const pendingPath = path.join(layout.baseDir, ".desktop-setup-pending");
     fs.mkdirSync(layout.baseDir, { recursive: true });
     fs.writeFileSync(pendingPath, layout.backendDir);
+    const dbChoiceWithToken = network?.githubToken ? { ...choice, githubToken: network.githubToken } : choice;
     const result = await runInstall({
-      layout, dbChoice: choice, overwriteConfig: Boolean(options.overwriteConfig), network, consolePort, signal, fetchImpl, log: logLine,
+      layout, dbChoice: dbChoiceWithToken, overwriteConfig: Boolean(options.overwriteConfig), network, consolePort, signal, fetchImpl, log: logLine,
       onStage(next) {
         stage = next;
         setSetup(setupStatus("running", stage, info.reuseConfig));
@@ -1019,6 +1146,10 @@ async function performSetup(info, choice, options, signal) {
     detectionAttempted = true;
     resume = true;
     setSetup(null);
+    if (backend && !backend.isRunning()) {
+      log("first-run setup complete, starting managed backend");
+      backend.start();
+    }
     return { ok: true };
   } catch (error) {
     logLine(error?.message || error);
@@ -1074,6 +1205,7 @@ function registerIpcHandlers() {
     }
     return { ok: true };
   });
+  ipcMain.handle("desktop:start-backend", () => startBackend());
   ipcMain.handle("desktop:restart-backend", () => restartBackend());
   ipcMain.handle("desktop:select-backend-dir", () => chooseBackendDir());
   ipcMain.handle("desktop:set-console-url", async (event, rawUrl) => {

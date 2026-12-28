@@ -63,7 +63,7 @@ test("routes settings, env and cli precedence", () => {
   assert.equal(base.consoleUrl, "http://127.0.0.1:7000/pallas/");
   assert.equal(base.backendCommand, "pallas-settings");
   assert.deepEqual(base.backendArgs, ["settings-arg"]);
-  assert.equal(base.autoStartBackend, true);
+  assert.equal(base.autoStartBackend, false);
   assert.equal(base.closeToTray, true);
 
   const overridden = resolveConfig({

@@ -270,7 +270,7 @@ test("fresh install extracts release, installs uv, writes sqlite config and hook
   assert.equal(settings.backendCommand, expectedUv);
   assert.deepEqual(settings.backendArgs, ["run", "pallas", "daemon"]);
   assert.equal(settings.backendCwd, layout.backendDir);
-  assert.equal(settings.autoStartBackend, true);
+  assert.equal(settings.autoStartBackend, false);
   assert.equal(syncCalls.length, 1);
   assert.deepEqual(syncCalls[0], { uvPath: expectedUv, backendDir: layout.backendDir });
   assert.ok(logs.some((line) => line.includes("SHA-256 校验通过")));
@@ -865,7 +865,12 @@ test("downloadFile retries after idle timeout and resolvePallasRelease rewrites 
     fetchImpl: async (url) => {
       seenUrls.push(url);
       if (url.includes("api.github.com")) return { ok: false, status: 403 };
-      return { ok: true, status: 200, url: "https://mirror.example/https://github.com/PallasBot/Pallas-Bot/releases/tag/v4.8.3" };
+      return {
+        ok: false,
+        status: 302,
+        url: "",
+        headers: new Headers({ location: "https://mirror.example/https://github.com/PallasBot/Pallas-Bot/releases/tag/v4.8.3" }),
+      };
     },
   });
   assert.equal(release.tag, "v4.8.3");

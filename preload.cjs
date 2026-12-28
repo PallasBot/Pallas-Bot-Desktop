@@ -8,6 +8,7 @@ const host = {
   getStatus: () => ipcRenderer.invoke("desktop:get-status"),
   retry: () => ipcRenderer.invoke("desktop:retry"),
   reload: () => ipcRenderer.invoke("desktop:reload"),
+  startBackend: () => ipcRenderer.invoke("desktop:start-backend"),
   restartBackend: () => ipcRenderer.invoke("desktop:restart-backend"),
   selectBackendDir: () => ipcRenderer.invoke("desktop:select-backend-dir"),
   openLogs: () => ipcRenderer.invoke("desktop:open-logs"),

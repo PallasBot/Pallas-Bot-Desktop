@@ -23,7 +23,7 @@ test("healthy, existing, external, manually configured and portable backends ski
     assert.equal(canOfferSetup({ ...opts, ...override }), false);
   }
   for (const override of [{ consoleUrl: "https://bot.example/pallas/" }, { backendCwd: "/custom" },
-    { backendCommand: "uv" }, { localBackendOverride: true }, { autoStartBackend: false }]) {
+    { backendCommand: "uv" }, { localBackendOverride: true }]) {
     assert.equal(canOfferSetup({ ...opts, config: { ...opts.config, ...override } }), false);
   }
 });
@@ -194,6 +194,9 @@ test("Windows rejects overly long backend paths, accepts socks5 proxy, and toler
   const longDir = path.join(root, "a".repeat(60), "b".repeat(60));
   assert.throws(() => validateBackendDir(longDir, app, inspectExistingBackend, { platform: "win32" }), /路径过长/);
   assert.equal(validateNetworkOptions({ proxyUrl: "socks5://127.0.0.1:7890" }).proxyUrl, "socks5://127.0.0.1:7890");
+  assert.equal(validateNetworkOptions({ githubToken: "ghp_test123" }).githubToken, "ghp_test123");
+  assert.throws(() => validateNetworkOptions({ githubToken: "bad token" }));
+  assert.equal(scrubSetupLog("token ghp_test123", null, { githubToken: "ghp_test123" }), "token [已隐藏]");
 
   fs.mkdirSync(path.join(root, "config"));
   fs.writeFileSync(path.join(root, "config", "pallas.toml"), '[bootstrap]\nport = "9096"\n');

@@ -23,7 +23,7 @@ function desktop(t, env = {}) {
     dialog: { showOpenDialog: async () => ({ filePaths: [root] }) } };
   const config = resolveConfig({ argv: [], env: {}, userDataDir: root });
   const context = vm.createContext({
-    __dirname: path.dirname(filename), process: { platform: "win32", env }, URL, AbortController,
+    __dirname: path.dirname(filename), process: { platform: "win32", env }, URL, AbortController, Headers, Response,
     setTimeout, clearTimeout, root, settings: config,
     require(id) {
       if (id === "electron") return electron;
@@ -65,7 +65,7 @@ test("health checks require 2xx", async t => {
   }
 });
 
-test("health checks wait when console frontend returns 503 and setupFetch prefers Electron net.fetch", async t => {
+test("health checks wait when console frontend returns 503 and setupFetch prefers Electron net.request", async t => {
   const { run, context } = desktop(t);
   context.fetch = async (url) => {
     if (String(url).endsWith("/api/health")) {
@@ -76,12 +76,33 @@ test("health checks wait when console frontend returns 503 and setupFetch prefer
   assert.equal(await run("checkHealth()"), false);
   assert.match(run("healthMessage"), /前端/);
 
-  const netFetch = t.mock.fn(async () => ({ ok: true }));
-  context.electronNet = { fetch: netFetch };
-  run("net.fetch = electronNet.fetch");
+  const { EventEmitter } = require("node:events");
+  let sawUrl = "";
+  context.electronNet = {
+    request(opts) {
+      sawUrl = opts.url;
+      const req = new EventEmitter();
+      req.setHeader = () => {};
+      req.followRedirect = () => {};
+      req.abort = () => {};
+      req.end = () => {
+        setImmediate(() => {
+          req.emit("redirect", 302, "GET", "https://github.com/PallasBot/Pallas-Bot/releases/tag/v4.8.3");
+          const res = new (require("node:stream").PassThrough)();
+          res.statusCode = 200;
+          res.headers = {};
+          req.emit("response", res);
+          res.end("ok");
+        });
+      };
+      return req;
+    },
+  };
+  run("net.request = electronNet.request");
   const fetcher = await run('setupFetch(null, "")');
-  await fetcher("https://example.test", {});
-  assert.equal(netFetch.mock.callCount(), 1);
+  const res = await fetcher("https://github.com/PallasBot/Pallas-Bot/releases/latest", {});
+  assert.equal(sawUrl, "https://github.com/PallasBot/Pallas-Bot/releases/latest");
+  assert.equal(res.url, "https://github.com/PallasBot/Pallas-Bot/releases/tag/v4.8.3");
 });
 
 test("portable login uses the outer executable and disables incomplete portable setups", t => {

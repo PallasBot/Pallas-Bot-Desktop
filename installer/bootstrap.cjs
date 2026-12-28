@@ -201,6 +201,11 @@ function normalizeTag(version) {
   return text;
 }
 
+function githubApiHeaders(network) {
+  const token = String(network?.githubToken || "").trim();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 async function resolvePallasRelease({
   version = "",
   sha256 = "",
@@ -218,7 +223,7 @@ async function resolvePallasRelease({
     const url = tag
       ? `${apiBase}/repos/${PALLAS_REPO}/releases/tags/${encodeURIComponent(tag)}`
       : `${apiBase}/repos/${PALLAS_REPO}/releases/latest`;
-    release = await fetchJson(url, { fetchImpl, signal });
+    release = await fetchJson(url, { fetchImpl, headers: githubApiHeaders(network), signal });
   } catch (error) {
     checkCancelled(signal);
     log(`读取 GitHub Release 元数据失败，将尝试直接下载：${error.message}`);
@@ -249,10 +254,12 @@ async function resolvePallasRelease({
       checkCancelled(signal);
       throw error;
     }
-    if (!response.ok) {
+    const isRedirect = response.status >= 300 && response.status < 400;
+    if (!response.ok && !isRedirect) {
       throw new Error(`无法获取最新 Pallas-Bot Release：HTTP ${response.status}`);
     }
-    const match = /\/releases\/tag\/([^/?#]+)/.exec(String(response.url || ""));
+    const redirectTarget = String(response.headers?.get?.("location") || response.url || "");
+    const match = /\/releases\/tag\/([^/?#]+)/.exec(redirectTarget);
     if (!match) throw new Error("无法从 GitHub 重定向解析最新 Pallas-Bot 版本");
     resolvedTag = decodeURIComponent(match[1]);
   }
@@ -308,7 +315,7 @@ async function resolveUvRelease({
     const url = tag
       ? `${apiBase}/repos/${UV_REPO}/releases/tags/${encodeURIComponent(tag)}`
       : `${apiBase}/repos/${UV_REPO}/releases/latest`;
-    release = await fetchJson(url, { fetchImpl, signal });
+    release = await fetchJson(url, { fetchImpl, headers: githubApiHeaders(network), signal });
   } catch (error) {
     checkCancelled(signal);
     log(`读取 uv Release 元数据失败，将尝试直接下载：${error.message}`);
@@ -778,6 +785,9 @@ function minimalPallasConfig(choice = { backend: "sqlite" }) {
     if (choice.user) lines.push(`user = ${tomlString(choice.user)}`);
     if (choice.password) lines.push(`password = ${tomlString(choice.password)}`);
   }
+  if (choice.githubToken) {
+    lines.push("", "[env]", `PALLAS_PROTOCOL_GITHUB_TOKEN = ${tomlString(choice.githubToken)}`);
+  }
   lines.push("");
   return lines.join("\n");
 }
@@ -827,7 +837,7 @@ function writeSettingsFile(settingsPath, { uvPath, backendDir, consolePort, log 
     next.backendArgs = [...DEFAULT_BACKEND_ARGS];
   }
   if (!next.backendCwd) next.backendCwd = backendDir;
-  if (next.autoStartBackend === undefined) next.autoStartBackend = true;
+  if (next.autoStartBackend === undefined) next.autoStartBackend = false;
   if (next.closeToTray === undefined) next.closeToTray = true;
   writeJsonFile(settingsPath, next);
   log(`已写入桌面壳配置：${settingsPath}`);

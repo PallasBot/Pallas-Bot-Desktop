@@ -281,7 +281,8 @@
               <label class="span-columns" hidden>自定义镜像地址<input id="index-url" placeholder="https://example.com/simple/" /></label>
               <label class="span-columns">代理地址（选填，支持 HTTP / SOCKS5）<input id="proxy" type="text" autocomplete="off" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7890" /></label>
               <label class="span-columns">GitHub 下载加速前缀（选填）<input id="github" placeholder="https://example.com/" /></label>
-              <div>后端安装目录<div id="setup-dir"></div></div>
+              <label class="span-columns">GitHub 令牌（选填，用于避免 API 限流并同步给 Bot）<input id="github-token" type="password" autocomplete="off" placeholder="ghp_... / github_pat_..." /></label>
+              <div>后端安装目录<div id="setup-dir"></div><div id="dir-error" style="color: var(--danger); font-size: 12px; margin-top: 4px;" hidden></div></div>
               <button id="change-dir" type="button">更改…</button>
             </div>
           </details>
@@ -290,6 +291,7 @@
         <div class="actions" id="connection-actions">
           <button type="button" id="cancel-setup" hidden>取消准备</button>
           <button class="primary" type="submit" id="setup-submit" form="setup-form" aria-describedby="setup-note" hidden>准备并启动</button>
+          <button type="button" class="primary" id="start-backend" hidden>启动后端</button>
           <button type="button" class="primary" id="retry">重新检查</button>
           <button type="button" id="select-dir">选择已有后端目录</button>
         </div>
@@ -322,6 +324,7 @@
       const dirEl = document.getElementById("dir");
       const modeEl = document.getElementById("backend-mode");
       const metaEl = document.getElementById("meta");
+      const startBtn = document.getElementById("start-backend");
       const retryBtn = document.getElementById("retry");
       const selectDirBtn = document.getElementById("select-dir");
       const restartBtn = document.getElementById("restart-backend");
@@ -364,10 +367,12 @@
       const mirror = document.getElementById("mirror");
       const indexUrl = document.getElementById("index-url");
       const proxy = document.getElementById("proxy");
+      const githubToken = document.getElementById("github-token");
       const consolePort = document.getElementById("console-port");
       const portMessage = document.getElementById("port-message");
       const changeDir = document.getElementById("change-dir");
       const setupDir = document.getElementById("setup-dir");
+      const dirError = document.getElementById("dir-error");
       let portTimer;
       let portGeneration = 0;
 
@@ -426,7 +431,17 @@
 
       mirror.addEventListener("change", () => { indexUrl.parentElement.hidden = mirror.value !== "custom"; });
       consolePort.addEventListener("input", schedulePortCheck);
-      changeDir.addEventListener("click", () => void run(changeDir, "正在选择后端目录", () => host.chooseSetupBackendDir()));
+      changeDir.addEventListener("click", () => {
+        dirError.hidden = true;
+        void run(changeDir, "正在选择后端目录", async () => {
+          const res = await host.chooseSetupBackendDir();
+          if (res?.ok === false && !res.canceled && res.error) {
+            setText(dirError, res.error);
+            dirError.hidden = false;
+          }
+          return res;
+        });
+      });
       cancelBtn.addEventListener("click", () => void run(cancelBtn, "", async () => {
         cancelBtn.disabled = true;
         try {
@@ -494,7 +509,7 @@
         dbChoice.hidden = hideDbChoice;
         dbChoice.disabled = settingUp || Boolean(busy) || dbChoice.hidden;
         if (!setupVisible) {
-          dbPassword.value = proxy.value = "";
+          dbPassword.value = proxy.value = githubToken.value = "";
           overwriteDb.checked = false;
         }
         setText(setupBtn, settingUp ? "正在准备…" : detectedExistingPallasPort ? "直接连接控制台" : setup?.phase === "error" ? "重试准备" : "准备并启动");
@@ -514,12 +529,15 @@
         restartBtn.disabled = !host || !backend.managed || (Boolean(status?.consoleReady) && !backend.running);
         restartBtn.title = backend.managed ? "" : "外部启动的后端请在原终端重启";
 
-        for (const el of [retryBtn, selectDirBtn, restartBtn, resetSetupBtn, backendLogsBtn, logsBtn, quitBtn]) {
+        const canManualStart = Boolean(host?.startBackend && backend.managed && !backend.running && !setupVisible && !status?.consoleReady);
+        startBtn.hidden = !canManualStart;
+        startBtn.disabled = !canManualStart || Boolean(busy) || settingUp;
+        for (const el of [startBtn, retryBtn, selectDirBtn, restartBtn, resetSetupBtn, backendLogsBtn, logsBtn, quitBtn]) {
           el.setAttribute("aria-disabled", String(!host || Boolean((busy && el !== quitBtn && el !== logsBtn && el !== backendLogsBtn) || (settingUp && el !== logsBtn && el !== backendLogsBtn))));
         }
         const chooseFirst = status?.detectionSource === "none" && !backend.managed && !status?.consoleReady;
-        selectDirBtn.classList.toggle("primary", Boolean(chooseFirst && !setupVisible));
-        retryBtn.classList.toggle("primary", !chooseFirst && !setupVisible);
+        selectDirBtn.classList.toggle("primary", Boolean(chooseFirst && !setupVisible && !canManualStart));
+        retryBtn.classList.toggle("primary", !chooseFirst && !setupVisible && !canManualStart);
         if (!host) {
           setState("error", "无法读取桌面连接状态", "桌面宿主接口不可用。请从 Pallas-Bot 桌面应用重新打开。");
         } else if (status?.consoleReady && !busy) {
@@ -538,9 +556,11 @@
         } else if (actionError) {
           setState("error", "操作未完成", actionError);
         } else if (backend.managed && backend.lastError) {
-          setState("error", "托管后端未能启动", `${backend.lastError}。可打开日志查看详情。`);
+          setState("error", "托管后端未能启动", `${backend.lastError}。可打开日志查看详情，或调整配置后重新启动。`);
         } else if (backend.managed && backend.running) {
           setState("wait", "正在等待后端就绪", "无需重复启动，连接成功后会自动打开控制台。");
+        } else if (canManualStart) {
+          setState("offline", "后端尚未启动", "确认目录和连接配置无误后，点击「启动后端」即可启动并打开控制台。");
         } else if (chooseFirst) {
           setState("offline", "未找到本地安装", "选择已有的 Pallas-Bot 安装目录，或者在外部启动后重新检查。");
         } else if (detail) {
@@ -608,9 +628,10 @@
           network: {
             mirrorPreset: mirror.value, pypiIndex: indexUrl.value,
             proxyUrl: proxy.value, githubMirror: document.getElementById("github").value,
+            githubToken: githubToken.value,
           },
         };
-        dbPassword.value = "";
+        dbPassword.value = githubToken.value = "";
         if (setupForm.contains(document.activeElement) || setupBtn === document.activeElement) statusHead.focus();
         void run(setupBtn, "正在确认首次设置", () => host.setupLocal(choice)).then(() => {
           if (!setupForm.hidden && !setupBtn.disabled && document.activeElement === statusHead) setupBtn.focus();
@@ -618,6 +639,7 @@
       });
 
       overwriteDb.addEventListener("change", () => render());
+      startBtn.addEventListener("click", () => void run(startBtn, "正在启动托管后端", () => host.startBackend()));
       retryBtn.addEventListener("click", () => void run(retryBtn, "正在重新检查后端", () => host.retry()));
       selectDirBtn.addEventListener("click", () => void run(selectDirBtn, "正在选择安装目录", () => host.selectBackendDir()));
       restartBtn.addEventListener("click", () => void run(restartBtn, "正在重启托管后端", () => host.restartBackend()));
