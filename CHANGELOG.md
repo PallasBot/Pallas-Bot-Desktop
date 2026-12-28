@@ -1,5 +1,11 @@
 # Pallas-Bot Desktop
 
+## [0.1.0-beta.4](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.4)
+
+### Fixed
+
+- 禁止 NSIS 安装器将桌面应用安装到已有 Pallas-Bot 后端目录、Git 仓库或非空目录，防止后续升级或卸载时误清空用户原有文件。
+
 ## [0.1.0-beta.3](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.3)
 
 ### Added
