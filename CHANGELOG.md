@@ -1,5 +1,16 @@
 # Pallas-Bot Desktop
 
+## [0.1.0-beta.5](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.5)
+
+### Added
+
+- 加载页与托盘菜单新增「返回首次设置」入口，可一键清除旧后端绑定并回到配置向导（保留托盘与开机自启偏好）。
+- 首次设置检测到已有 `config/pallas.toml` 时，支持可选勾选「重新选择数据库」，自动备份原配置为 `.bak` 后切换为 SQLite / PostgreSQL / MongoDB。
+
+### Fixed
+
+- 后端进程非零退出时补充提取 `uv` 等 CLI 的 `error:` 输出摘要，避免界面仅显示退出码。
+
 ## [0.1.0-beta.4](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.4)
 
 ### Fixed
