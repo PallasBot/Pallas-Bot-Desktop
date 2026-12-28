@@ -148,3 +148,37 @@ test("non-HTTP listeners are occupied", async t => {
   t.after(() => server.close());
   assert.equal(await checkSetupPort(server.address().port), "occupied");
 });
+
+test("existing port respects TOML syntax, dotenv and WebUI overrides", t => {
+  const fs = require("node:fs");
+  const { existingConsolePort } = require("../lib/first-run.cjs");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "console-port-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "config"));
+  const config = path.join(root, "config", "pallas.toml");
+  fs.writeFileSync(config, "[bootstrap]\nport = 9_090");
+  assert.equal(existingConsolePort(root), 9090);
+  fs.writeFileSync(config, "bootstrap.port = 9091\n[postgres]\nport = 5432");
+  assert.equal(existingConsolePort(root), 9091);
+  fs.writeFileSync(path.join(root, ".env"), 'PORT="9092" # override');
+  assert.equal(existingConsolePort(root), 9092);
+  fs.mkdirSync(path.join(root, "data"));
+  fs.writeFileSync(path.join(root, "data", "webui.json"), '{"port":9093}');
+  assert.equal(existingConsolePort(root), 9093);
+  fs.writeFileSync(path.join(root, "config", "webui.json"), '{"port":9094}');
+  assert.equal(existingConsolePort(root), 9094);
+  fs.mkdirSync(path.join(root, "data", "pallas_config"));
+  fs.writeFileSync(path.join(root, "data", "pallas_config", "webui.json"), '{"env":{"PORT":"9095"}}');
+  assert.equal(existingConsolePort(root), 9095);
+});
+
+test("browser forbidden console ports are rejected", () => {
+  const { validateConsolePort } = require("../lib/first-run.cjs");
+  for (const port of [22, 6000, "6667", 6679, 10080]) assert.throws(() => validateConsolePort(port), /浏览器安全策略/);
+  for (const port of [8088, 9090]) assert.equal(validateConsolePort(port), port);
+});
+
+test("proxy username and password are scrubbed in raw and decoded form", () => {
+  const network = { proxyUrl: "http://alice%40org:p%40ss@localhost" };
+  assert.equal(scrubSetupLog("alice%40org alice@org p%40ss p@ss", null, network), Array(4).fill("[已隐藏]").join(" "));
+});

@@ -21,7 +21,7 @@ const {
   canOfferSetup, checkSetupPort, existingConsolePort, installedWindows, scrubSetupLog,
   setupStatus, trustedSetupSender, validateBackendDir, validateSetupChoice, validateSetupOptions,
 } = require("./lib/first-run.cjs");
-const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, pendingSyncDirs, resolveLayout, runInstall } = require("./installer/bootstrap.cjs");
+const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, pathKey, pendingSyncDirs, resolveLayout, runInstall } = require("./installer/bootstrap.cjs");
 const { buildHealthUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
 const { createBackendManager } = require("./lib/backend.cjs");
 const { checkForDesktopUpdate } = require("./lib/updater.cjs");
@@ -48,6 +48,7 @@ let healthMessage = "";
 let loadGeneration = 0;
 let trayMenuDirty = false;
 let shutdownInProgress = false;
+let shutdownComplete = false;
 let detection = null;
 let detectionAttempted = false;
 let autoDetectedCommand = false;
@@ -68,8 +69,9 @@ function setupPending(dir = installLayout?.backendDir) {
   const { baseDir, backendDir } = installLayout;
   const pending = path.join(baseDir, ".desktop-setup-pending");
   try {
-    if (fs.existsSync(pending) && (fs.readFileSync(pending, "utf8") || backendDir) === dir) return true;
-    return pendingSyncDirs(path.join(baseDir, ".dependency-sync-pending"), baseDir).has(dir);
+    const key = pathKey(dir, process.platform);
+    if (fs.existsSync(pending) && pathKey(fs.readFileSync(pending, "utf8") || backendDir, process.platform) === key) return true;
+    return pendingSyncDirs(path.join(baseDir, ".dependency-sync-pending"), baseDir, process.platform).has(key);
   } catch {
     return true;
   }
@@ -161,6 +163,7 @@ function setupBackendManager() {
     cwd: config.backendCwd,
     env,
     logFile: path.join(logDir, "backend.log"),
+    canStart: () => !quitting && !shutdownInProgress,
     onStatus: () => {
       trayMenuDirty = true;
       sendStatus();
@@ -180,7 +183,7 @@ async function resolveDetectedBackend({ explicitCwd = config.backendCwd, force =
     explicitCwd: explicitCwd || "",
   });
   if (found && !explicitCwd && !config.backendCommand && !config.localBackendOverride && setupPending() &&
-      path.resolve(found.backendDir).toLowerCase() === path.resolve(installLayout.backendDir).toLowerCase()) {
+      pathKey(found.backendDir) === pathKey(installLayout.backendDir)) {
     found = null;
   }
   if (!found && !setupPending() && defaultConfigExists() && isPallasBotDir(installLayout.backendDir) &&
@@ -230,7 +233,7 @@ async function checkHealth() {
       redirect: "manual",
       signal: controller.signal,
     });
-    if (response.status >= 200 && response.status < 500) {
+    if (response.status >= 200 && response.status < 300) {
       healthMessage = "";
       return true;
     }
@@ -451,6 +454,16 @@ function setTraySetting(key, menuItem, apply) {
   sendStatus();
 }
 
+function canAutoLaunch() {
+  return process.platform === "darwin" || (process.platform === "win32" &&
+    (!process.env.PORTABLE_EXECUTABLE_DIR || Boolean(process.env.PORTABLE_EXECUTABLE_FILE)));
+}
+
+function setAutoLaunch(openAtLogin) {
+  const file = process.platform === "win32" && process.env.PORTABLE_EXECUTABLE_FILE;
+  app.setLoginItemSettings(file ? { openAtLogin, path: file } : { openAtLogin });
+}
+
 function updateTrayMenu() {
   if (!tray) return;
   const backendStatus = backend?.getStatus();
@@ -517,10 +530,8 @@ function updateTrayMenu() {
       label: "开机自启",
       type: "checkbox",
       checked: Boolean(config?.autoLaunch),
-      enabled: process.platform === "win32" || process.platform === "darwin",
-      click: (menuItem) => setTraySetting("autoLaunch", menuItem, (openAtLogin) => {
-        app.setLoginItemSettings({ openAtLogin });
-      }),
+      enabled: canAutoLaunch(),
+      click: (menuItem) => setTraySetting("autoLaunch", menuItem, setAutoLaunch),
     },
     { type: "separator" },
     {
@@ -597,6 +608,7 @@ function configureApplicationMenu() {
 }
 
 async function restartBackend() {
+  if (quitting || shutdownInProgress) return { ok: false, error: "桌面应用正在退出。" };
   if (setupTask) return { ok: false, error: "请等待首次设置完成。" };
   if (!config?.backendCommand) {
     await resolveDetectedBackend({ force: true });
@@ -608,7 +620,9 @@ async function restartBackend() {
   consoleReady = false;
   await showLoadingPage({ force: true });
   sendStatus();
-  await backend.restart();
+  if (quitting || shutdownInProgress) return { ok: false, error: "桌面应用正在退出。" };
+  const status = await backend.restart();
+  if (status.lastError || !status.running) return { ok: false, error: status.lastError || "后端未启动。" };
   void ensureConsole({ force: true });
   return { ok: true };
 }
@@ -637,9 +651,23 @@ async function chooseBackendDir() {
     return { ok: false, error: "invalid_dir" };
   }
   try {
-    updateSettingsFile(config.settingsPath, { backendCwd: dir });
+    const patch = { backendCwd: dir };
+    if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/pallas\/$/.test(config.consoleUrl)) {
+      const port = existingConsolePort(dir);
+      const url = new URL(config.consoleUrl);
+      if (port && Number(url.port) !== port) {
+        url.port = String(port);
+        patch.consoleUrl = url.href;
+      }
+    }
+    if (backend?.isRunning() && !await backend.stopAndWait(3000, 1500)) {
+      return { ok: false, error: "未能确认后端已停止，已取消切换目录。" };
+    }
+    updateSettingsFile(config.settingsPath, patch);
+    if (patch.consoleUrl) setConsoleUrl(patch.consoleUrl);
   } catch (error) {
     log(`save settings failed: ${error?.message || error}`);
+    return { ok: false, error: error.message };
   }
   config.backendCwd = dir;
   setSetup(null);
@@ -647,9 +675,6 @@ async function chooseBackendDir() {
     config.backendCommand = "";
     config.backendArgs = [];
     autoDetectedCommand = false;
-  }
-  if (backend?.isRunning()) {
-    await backend.stopAndWait(3000, 1500);
   }
   detectionAttempted = false;
   detection = null;
@@ -799,7 +824,9 @@ async function performSetup(info, choice, options, signal) {
     const state = await checkSetupPort(consolePort, signal);
     checkCancelled(signal);
     if (state === "pallas") {
-      setConsoleUrl(`http://127.0.0.1:${consolePort}/pallas/`);
+      const consoleUrl = `http://127.0.0.1:${consolePort}/pallas/`;
+      if (consoleUrl !== config.consoleUrl) updateSettingsFile(config.settingsPath, { consoleUrl });
+      setConsoleUrl(consoleUrl);
       resume = true;
       setSetup(null);
       return { ok: true };
@@ -928,11 +955,9 @@ async function onReady() {
     `starting app=${app.getVersion()} electron=${process.versions.electron} platform=${process.platform} url=${config.consoleUrl}`,
   );
 
-  if (config.autoLaunch) {
+  if (config.autoLaunch && canAutoLaunch()) {
     try {
-      if (process.platform === "win32" || process.platform === "darwin") {
-        app.setLoginItemSettings({ openAtLogin: true });
-      }
+      setAutoLaunch(true);
     } catch (error) {
       log(`auto-launch unavailable: ${error?.message || error}`);
     }
@@ -980,11 +1005,14 @@ if (!hasLock) {
       return;
     }
     quitting = true;
-    if (backend?.isRunning() && !shutdownInProgress) {
-      event.preventDefault();
-      shutdownInProgress = true;
-      void backend.stopAndWait(3000, 1500).finally(() => app.quit());
-    }
+    if (shutdownComplete || (!shutdownInProgress && !backend?.isRunning())) return;
+    event.preventDefault();
+    if (shutdownInProgress) return;
+    shutdownInProgress = true;
+    void backend.stopAndWait(3000, 1500).finally(() => {
+      shutdownComplete = true;
+      app.quit();
+    });
   });
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();

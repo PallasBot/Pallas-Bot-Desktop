@@ -362,6 +362,7 @@ test("simulates Windows bootstrap path, ZIP fallback and uv invocation in Linux"
     platform: "win32",
     env,
     syncProject: undefined,
+    network: { proxyUrl: "http://proxyuser:proxysecret@localhost:7890" },
     runProcess: async (exe, args, opts) => {
       commands.push([exe, args]);
       if (exe === "tar" && args[1].endsWith(".zip")) {
@@ -375,6 +376,7 @@ test("simulates Windows bootstrap path, ZIP fallback and uv invocation in Linux"
       if (exe.endsWith("uv.exe")) {
         assert.deepEqual(args, ["sync", "--extra", "perf"]);
         assert.equal(opts.cwd, layout.backendDir);
+        assert.equal(opts.scrub("proxyuser:proxysecret"), "[已隐藏]:[已隐藏]");
         return { code: 0 };
       }
       return bootstrap.runProcess(exe, args, opts);
@@ -701,6 +703,7 @@ test("mirror rewrites only GitHub assets and uv receives private network setting
   }
   const env = bootstrap.buildNetworkEnv(network, { KEEP: "yes" });
   assert.equal(env.KEEP, "yes");
+  assert.equal(env.UV_INDEX, network.pypiIndex);
   assert.equal(env.UV_DEFAULT_INDEX, network.pypiIndex);
   assert.equal(env.HTTPS_PROXY, network.proxyUrl);
   const progress = [];
@@ -793,4 +796,28 @@ test("cancelled custom sync does not rerun sync in a different healthy backend",
     layout: { ...layout, backendDir: custom }, signal: controller.signal, syncProject: async () => controller.abort(),
   })), { code: "SETUP_CANCELLED" });
   await bootstrap.runInstall(installOptions(home, "", { layout, syncProject: async () => assert.fail("unexpected sync") }));
+});
+
+test("pending directory keys ignore case only on Windows", t => {
+  const home = makeTemp(t, "pending-");
+  const marker = path.join(home, ".dependency-sync-pending");
+  fs.writeFileSync(marker, JSON.stringify([path.join(home, "Backend")]));
+  for (const platform of ["win32", "linux"]) {
+    const key = bootstrap.pathKey(path.join(home, "backend"), platform);
+    assert.equal(bootstrap.pendingSyncDirs(marker, home, platform).has(key), platform === "win32");
+  }
+});
+
+test("process output is scrubbed before buffer and error tail truncation", async () => {
+  const secret = "proxy-user-sensitive";
+  const options = { env: { SECRET: secret }, scrub: line => line.replaceAll(secret, "[hidden]") };
+  const script = "console.log(process.env.SECRET + 'x'.repeat(Number(process.argv[1])))";
+  const { output } = await bootstrap.runProcess(process.execPath, ["-e", script, "15990"], options);
+  assert.doesNotMatch(output, /sensitive/);
+  await assert.rejects(bootstrap.runProcess(process.execPath,
+    ["-e", script + ";process.exitCode=1", "1490"], options), error => {
+    assert.match(error.message, /exit 1/);
+    assert.doesNotMatch(error.message, /sensitive/);
+    return true;
+  });
 });

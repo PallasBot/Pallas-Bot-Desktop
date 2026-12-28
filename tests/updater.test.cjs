@@ -65,6 +65,7 @@ test("selects the highest beta or stable update for a beta installation", () => 
 test("stable installations ignore prereleases and releases at or below their version", () => {
   const releases = [
     release("v1.1.0-beta.1"),
+    release("v1.1.0-beta.3", { prerelease: false }),
     release("v1.1.0", { prerelease: true }),
     release("v1.0.0"),
     release("v0.9.0"),

@@ -41,11 +41,14 @@ test("Windows backend stop uses taskkill tree and escalates to /F on timeout", a
     spawnImpl: () => child,
     execFileImpl: (file, args, _opts, cb) => {
       execCalls.push({ file, args });
-      if (args.includes("/F")) {
-        child.exitCode = 0;
-        setImmediate(() => child.emit("exit", 0, null));
-      }
-      cb?.(null, "", "");
+      setImmediate(() => {
+        assert.deepEqual(child.signals, []);
+        if (args.includes("/F")) {
+          child.exitCode = 0;
+          child.emit("exit", 0, null);
+        }
+        cb(null, "", "");
+      });
     },
   });
 
@@ -54,6 +57,7 @@ test("Windows backend stop uses taskkill tree and escalates to /F on timeout", a
   const exited = await manager.stopAndWait(30, 100);
   assert.equal(exited, true);
   assert.equal(manager.isRunning(), false);
+  assert.deepEqual(child.signals, []);
   assert.deepEqual(execCalls, [
     { file: "taskkill.exe", args: ["/PID", "2468", "/T"] },
     { file: "taskkill.exe", args: ["/PID", "2468", "/T", "/F"] },
@@ -103,4 +107,49 @@ test("POSIX backend restart sends SIGTERM then SIGKILL on timeout", async (t) =>
   assert.deepEqual(children[0].signals, ["SIGTERM", "SIGKILL"]);
   manager.start();
   assert.equal(manager.getStatus().pid, 1002);
+});
+
+test("Windows waits for forced taskkill before falling back to SIGKILL", async () => {
+  const child = createFakeChild();
+  const manager = createBackendManager({
+    command: "uv", platform: "win32", spawnImpl: () => child,
+    execFileImpl: (_, args, opts, callback) => setImmediate(() => {
+      assert.deepEqual(child.signals, []);
+      callback(args.includes("/F") ? new Error("failed") : null);
+    }),
+  });
+  manager.start();
+  assert.equal(await manager.stopAndWait(5, 50), true);
+  assert.deepEqual(child.signals, ["SIGKILL"]);
+});
+
+test("concurrent restarts stop and replace the backend once", async () => {
+  const children = [];
+  const manager = createBackendManager({ command: "uv", platform: "linux", spawnImpl() {
+    const child = createFakeChild(children.length + 1);
+    children.push(child);
+    return child;
+  } });
+  manager.start();
+  const requests = [manager.restart(), manager.restart()];
+  children[0].exitCode = 0;
+  children[0].emit("exit", 0);
+  assert.deepEqual((await Promise.all(requests)).map(status => status.pid), [2, 2]);
+  assert.equal(children.length, 2);
+  assert.deepEqual(children[0].signals, ["SIGTERM"]);
+});
+
+test("restart retains a process that has not confirmed exit after both signals", async () => {
+  const child = createFakeChild();
+  child.kill = signal => { child.killed = true; child.signals.push(signal); };
+  let starts = 0;
+  const manager = createBackendManager({ command: "uv", platform: "linux",
+    spawnImpl() { starts++; return child; } });
+  manager.start();
+  const status = await manager.restart(5, 5);
+  assert.match(status.lastError, /停止/);
+  assert.equal(manager.isRunning(), true);
+  manager.start();
+  assert.equal(starts, 1);
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
 });

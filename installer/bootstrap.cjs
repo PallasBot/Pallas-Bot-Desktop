@@ -142,6 +142,7 @@ function rewriteDownloadUrl(url, githubMirror = "") {
 function buildNetworkEnv(network = {}, baseEnv = process.env) {
   const next = { ...baseEnv };
   if (network?.pypiIndex) {
+    next.UV_INDEX = network.pypiIndex;
     next.UV_DEFAULT_INDEX = network.pypiIndex;
   }
   if (network?.githubMirror) {
@@ -420,7 +421,7 @@ function killChildTree(child, platform = process.platform) {
   }
 }
 
-function runProcess(command, args = [], { cwd, env, log, streamOutput = false, signal, onLine, platform = process.platform } = {}) {
+function runProcess(command, args = [], { cwd, env, log, streamOutput = false, signal, onLine, scrub = line => line, platform = process.platform } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(installFailure("SETUP_CANCELLED", "已取消安装准备"));
@@ -428,20 +429,24 @@ function runProcess(command, args = [], { cwd, env, log, streamOutput = false, s
     }
     let settled = false;
     let output = "";
-    let pendingLine = "";
     const emitLine = (line) => {
       if (!line) return;
+      line = scrub(line);
       output += `${line}\n`;
       if (output.length > 16000) output = output.slice(-16000);
       if (streamOutput && log) log(line);
       if (onLine) onLine(line);
     };
-    const collect = (chunk) => {
-      pendingLine += chunk.toString("utf8");
-      const parts = pendingLine.split(/\r?\n/);
-      pendingLine = parts.pop() ?? "";
-      for (const line of parts) emitLine(line);
-    };
+    function collect(stream) {
+      let pending = "";
+      stream.setEncoding("utf8");
+      stream.on("data", chunk => {
+        const parts = (pending + chunk).split(/\r?\n/);
+        pending = parts.pop();
+        for (const line of parts) emitLine(line);
+      });
+      stream.on("end", () => emitLine(pending));
+    }
     let child;
     try {
       child = spawn(command, args, {
@@ -462,8 +467,8 @@ function runProcess(command, args = [], { cwd, env, log, streamOutput = false, s
     const cleanup = () => {
       signal?.removeEventListener("abort", onAbort);
     };
-    child.stdout?.on("data", collect);
-    child.stderr?.on("data", collect);
+    collect(child.stdout);
+    collect(child.stderr);
     child.on("error", (error) => {
       cleanup();
       if (settled) return;
@@ -474,7 +479,6 @@ function runProcess(command, args = [], { cwd, env, log, streamOutput = false, s
       cleanup();
       if (settled) return;
       settled = true;
-      if (pendingLine) emitLine(pendingLine);
       if (signal?.aborted) {
         reject(installFailure("SETUP_CANCELLED", "已取消安装准备"));
       } else if (code === 0) {
@@ -482,7 +486,7 @@ function runProcess(command, args = [], { cwd, env, log, streamOutput = false, s
       } else {
         const reason = signalName ? `signal ${signalName}` : `exit ${code}`;
         const tail = output.trim().slice(-1500);
-        reject(new Error(`命令失败（${reason}）：${command} ${args.join(" ")}${tail ? `\n${tail}` : ""}`));
+        reject(new Error(`命令失败（${reason}）：${scrub([command, ...args].join(" "))}${tail ? `\n${tail}` : ""}`));
       }
     });
   });
@@ -852,11 +856,17 @@ async function prepareWindowsSecrets(root, run, log) {
   log("已限制后端目录仅当前 Windows 用户访问，并适配 v4.8.0 密钥文件写入。");
 }
 
-function pendingSyncDirs(file, baseDir) {
+function pathKey(dir, platform = process.platform) {
+  const resolved = path.resolve(dir);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function pendingSyncDirs(file, baseDir, platform = process.platform) {
   if (!fs.existsSync(file)) return new Set();
   const text = fs.readFileSync(file, "utf8");
   // Older installers used an empty marker for the default backend.
-  return new Set(text ? JSON.parse(text) : [path.join(baseDir, "backend")]);
+  const dirs = text ? JSON.parse(text) : [path.join(baseDir, "backend")];
+  return new Set(dirs.map(dir => pathKey(dir, platform)));
 }
 
 async function ensureDependencies(uvPath, layout, reusedExisting, options) {
@@ -864,16 +874,17 @@ async function ensureDependencies(uvPath, layout, reusedExisting, options) {
   checkCancelled(signal);
   const { backendDir, baseDir } = layout;
   const marker = path.join(baseDir, ".dependency-sync-pending");
-  const pending = pendingSyncDirs(marker, baseDir);
-  if (reusedExisting && fs.existsSync(path.join(backendDir, ".venv")) && !pending.has(backendDir)) {
+  const pending = pendingSyncDirs(marker, baseDir, options.platform);
+  const key = pathKey(backendDir, options.platform);
+  if (reusedExisting && fs.existsSync(path.join(backendDir, ".venv")) && !pending.has(key)) {
     log("复用已有的后端依赖环境");
     return;
   }
-  pending.add(backendDir);
+  pending.add(key);
   writeJsonFile(marker, [...pending]);
   await syncProject(uvPath, backendDir, options);
   checkCancelled(signal);
-  pending.delete(backendDir);
+  pending.delete(key);
   if (pending.size) writeJsonFile(marker, [...pending]);
   else fs.rmSync(marker, { force: true });
 }
@@ -895,7 +906,6 @@ async function runInstall(options = {}) {
     signal, network, onProgress,
   } = options;
   checkCancelled(signal);
-  const run = (cmd, args, opts) => execute(cmd, args, { ...opts, signal });
   const requestedPort = options.consolePort ?? options.dbChoice?.consolePort;
   const consolePort = requestedPort === undefined ? undefined : validateConsolePort(requestedPort);
   const layout = options.layout || resolveLayout({ platform, env, homeDir });
@@ -916,6 +926,13 @@ async function runInstall(options = {}) {
   const configPath = path.join(layout.backendDir, "config", "pallas.toml");
   const writeInitialConfig = !reusedExisting || !fs.existsSync(configPath);
   const dbChoice = writeInitialConfig ? (options.dbChoice || readDbChoice({ env, log })) : null;
+
+  const scrub = line => scrubSetupLog(line, dbChoice, network);
+  const run = (cmd, args, opts) => execute(cmd, args, {
+    ...opts, signal,
+    // whoami receives no setup credentials and its SID must remain intact for icacls.
+    scrub: cmd === "whoami.exe" ? undefined : scrub,
+  });
 
   let releaseTag = "";
   if (reusedExisting) {
@@ -988,7 +1005,7 @@ async function runInstall(options = {}) {
 
   onStage("dependencies");
   await ensureDependencies(uvPath, layout, reusedExisting, {
-    env, log, runProcess: run, network, signal, onProgress, syncProject,
+    platform, env, log, runProcess: run, network, signal, onProgress, syncProject,
   });
 
   onStage("configure");
@@ -1074,6 +1091,7 @@ module.exports = {
   minimalPallasConfig,
   normalizeDbBackend,
   normalizeTag,
+  pathKey,
   pendingSyncDirs,
   readDbChoice,
   resolveLayout,
