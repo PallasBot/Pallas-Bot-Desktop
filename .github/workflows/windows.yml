@@ -3,20 +3,61 @@ on:
   pull_request:
   workflow_dispatch:
   push:
-    branches: [dev]
-    tags: ['v*-beta.*']
+    branches: [dev, main]
+    tags: ['v*']
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Verify signed release tag (aligned with Pallas-Bot)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag $TAG does not match SemVer vX.Y.Z[-prerelease]"
+            exit 1
+          fi
+          REF_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}")
+          OBJ_TYPE=$(echo "$REF_JSON" | jq -r '.object.type')
+          OBJ_SHA=$(echo "$REF_JSON" | jq -r '.object.sha')
+          if [ "$OBJ_TYPE" != "tag" ]; then
+            echo "::error::Release tag $TAG must be a signed annotated tag (got $OBJ_TYPE)"
+            exit 1
+          fi
+          TAG_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${OBJ_SHA}")
+          VERIFIED=$(echo "$TAG_JSON" | jq -r '.verification.verified // false')
+          REASON=$(echo "$TAG_JSON" | jq -r '.verification.reason // "unknown"')
+          if [ "$VERIFIED" != "true" ]; then
+            echo "::error::Tag $TAG signature is not verified by GitHub (reason=$REASON)"
+            exit 1
+          fi
+          if [[ "$TAG" != *-* ]]; then
+            git fetch origin main --depth=50
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Stable release tag $TAG must be an ancestor of origin/main"
+              exit 1
+            fi
+          fi
       - run: npm run check
       - run: npm test
+
   windows:
     needs: test
     runs-on: windows-latest
@@ -26,6 +67,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Align package version with release tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $tagVer = "$env:GITHUB_REF_NAME".TrimStart('v')
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          if ($pkg.version -ne $tagVer) {
+            npm version $tagVer --no-git-tag-version --allow-same-version
+          }
       - run: npm ci
       - run: npm run dist:win -- --x64 --publish never
       - name: Check artifacts and silent install
@@ -49,7 +98,7 @@ jobs:
           if ($install.ExitCode -ne 0 -or !(Test-Path "$dir\resources\desktop-installed") -or !(Test-Path "$dir\Pallas-Bot.exe")) { throw 'Install failed' }
       - name: Prepare SQLite backend and open the installed console
         env:
-          PALLAS_BOT_VERSION: v4.8.2
+          PALLAS_BOT_VERSION: v4.8.3
         run: |
           node -e "require('./installer/bootstrap.cjs').runInstall({log:console.log}).catch(e=>{console.error(e);process.exitCode=1})"
           if ($LASTEXITCODE) { throw 'Backend setup failed' }
@@ -75,7 +124,8 @@ jobs:
           path: |
             release/*.exe
             release/SHA256SUMS.txt
-  beta:
+
+  release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: windows
     runs-on: ubuntu-latest
@@ -83,15 +133,43 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/download-artifact@v4
         with:
           name: windows-x64
           path: release
-      - working-directory: release
+      - name: Prepare release notes and publish GitHub Release
+        working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           sha256sum -c SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
-            --title "Pallas-Bot Desktop $GITHUB_REF_NAME" \
-            --notes-file "../release-notes/$GITHUB_REF_NAME.md" *.exe SHA256SUMS.txt
+          NOTES_FILE="release-notes.md"
+          if [ -f "../release-notes/${TAG}.md" ]; then
+            cp "../release-notes/${TAG}.md" "$NOTES_FILE"
+          else
+            git tag -l --format='%(contents)' "$TAG" > "$NOTES_FILE"
+          fi
+          PREV_TAG=$(git tag --merged "$TAG" --sort=-v:refname 'v*' | grep -v "^${TAG}$" | head -n 1 || true)
+          if [ -n "$PREV_TAG" ]; then
+            {
+              echo ""
+              echo "### 提交明细 (${PREV_TAG}..${TAG})"
+              echo ""
+              git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..${TAG}"
+              echo ""
+            } >> "$NOTES_FILE"
+          fi
+          FLAGS=()
+          if [[ "$TAG" == *-* ]]; then
+            FLAGS+=(--prerelease --latest=false)
+          else
+            FLAGS+=(--latest)
+          fi
+          gh release create "$TAG" --verify-tag "${FLAGS[@]}" \
+            --title "Pallas-Bot Desktop ${TAG}" \
+            --notes-file "$NOTES_FILE" *.exe SHA256SUMS.txt
