@@ -238,8 +238,9 @@ async function resolvePallasRelease({
   let resolvedTag = tag;
   if (!resolvedTag) {
     let response;
+    const latestUrl = rewriteDownloadUrl(`${githubBase}/${PALLAS_REPO}/releases/latest`, network?.githubMirror);
     try {
-      response = await fetchImpl(`${githubBase}/${PALLAS_REPO}/releases/latest`, {
+      response = await fetchImpl(latestUrl, {
         headers: { "User-Agent": USER_AGENT },
         redirect: "follow",
         signal: combineSignal(signal, 30000),
@@ -337,68 +338,106 @@ async function sha256File(filePath) {
   return hash.digest("hex");
 }
 
-async function downloadFile(url, destPath, { fetchImpl = globalThis.fetch, log = () => {}, signal, onProgress } = {}) {
+async function downloadFile(
+  url,
+  destPath,
+  { fetchImpl = globalThis.fetch, log = () => {}, signal, onProgress, idleTimeoutMs = 45000, maxAttempts = 2 } = {},
+) {
   checkCancelled(signal);
   assertSafeUrl(url);
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  try {
-    const response = await fetchImpl(url, {
-      headers: { "User-Agent": USER_AGENT },
-      redirect: "follow",
-      signal: combineSignal(signal, 180000),
-    });
-    if (!response.ok) {
-      throw new Error(`下载失败 HTTP ${response.status}：${url}`);
-    }
-    if (!response.body) throw new Error(`下载响应为空：${url}`);
-    const total = Number(response.headers?.get?.("content-length") || 0);
-    let received = 0;
-    let nextReport = 25;
-    let lastProgressAt = 0;
-    const label = path.basename(destPath);
-    const reportProgress = (force = false) => {
-      if (!onProgress) return;
-      const now = Date.now();
-      const percent = total > 0 ? Math.min(100, Math.floor((received / total) * 100)) : undefined;
-      if (!force && now - lastProgressAt < 200) return;
-      lastProgressAt = now;
-      const mb = (received / (1024 * 1024)).toFixed(1);
-      const totalMb = total > 0 ? (total / (1024 * 1024)).toFixed(1) : "";
-      const detail = total > 0 ? `${label} · ${percent}%（${mb} / ${totalMb} MB）` : `${label} · 已下载 ${mb} MB`;
-      onProgress({ percent, received, total, detail });
+  const attempts = Math.max(1, Number(maxAttempts) || 1);
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    checkCancelled(signal);
+    const attemptController = new AbortController();
+    let idleTimer = null;
+    const onOuterAbort = () => attemptController.abort(signal.reason);
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        attemptController.abort(new Error(`下载超过 ${Math.round(idleTimeoutMs / 1000)} 秒无响应`));
+      }, idleTimeoutMs);
     };
-    const stream = new TransformStream({
-      transform(chunk, controller) {
-        if (signal?.aborted) {
-          controller.error(installFailure("SETUP_CANCELLED", "已取消下载"));
-          return;
-        }
-        received += chunk.byteLength;
-        if (total > 0) {
-          const percent = Math.floor((received / total) * 100);
-          if (percent >= nextReport) {
-            log(`已下载 ${percent}%（${received}/${total} 字节）`);
-            nextReport = Math.min(100, percent + 25);
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      signal?.removeEventListener("abort", onOuterAbort);
+    };
+    signal?.addEventListener("abort", onOuterAbort, { once: true });
+    resetIdleTimer();
+    try {
+      const response = await fetchImpl(url, {
+        headers: { "User-Agent": USER_AGENT },
+        redirect: "follow",
+        signal: attemptController.signal,
+      });
+      resetIdleTimer();
+      if (!response.ok) {
+        const error = new Error(`下载失败 HTTP ${response.status}：${url}`);
+        error.noRetry = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
+        throw error;
+      }
+      if (!response.body) throw new Error(`下载响应为空：${url}`);
+      const total = Number(response.headers?.get?.("content-length") || 0);
+      let received = 0;
+      let nextReport = 25;
+      let lastProgressAt = 0;
+      const label = path.basename(destPath);
+      const reportProgress = (force = false) => {
+        if (!onProgress) return;
+        const now = Date.now();
+        const percent = total > 0 ? Math.min(100, Math.floor((received / total) * 100)) : undefined;
+        if (!force && now - lastProgressAt < 200) return;
+        lastProgressAt = now;
+        const mb = (received / (1024 * 1024)).toFixed(1);
+        const totalMb = total > 0 ? (total / (1024 * 1024)).toFixed(1) : "";
+        const detail = total > 0 ? `${label} · ${percent}%（${mb} / ${totalMb} MB）` : `${label} · 已下载 ${mb} MB`;
+        onProgress({ percent, received, total, detail });
+      };
+      const stream = new TransformStream({
+        transform(chunk, controller) {
+          if (signal?.aborted) {
+            controller.error(installFailure("SETUP_CANCELLED", "已取消下载"));
+            return;
           }
-        }
-        reportProgress(false);
-        controller.enqueue(chunk);
-      },
-    });
-    const file = fs.createWriteStream(destPath);
-    await pipeline(Readable.fromWeb(response.body.pipeThrough(stream)), file, signal ? { signal } : {});
-    if (total > 0 && received !== total) {
-      throw new Error(`下载不完整：期望 ${total} 字节，实际 ${received} 字节`);
+          resetIdleTimer();
+          received += chunk.byteLength;
+          if (total > 0) {
+            const percent = Math.floor((received / total) * 100);
+            if (percent >= nextReport) {
+              log(`已下载 ${percent}%（${received}/${total} 字节）`);
+              nextReport = Math.min(100, percent + 25);
+            }
+          }
+          reportProgress(false);
+          controller.enqueue(chunk);
+        },
+      });
+      const file = fs.createWriteStream(destPath);
+      await pipeline(Readable.fromWeb(response.body.pipeThrough(stream)), file, { signal: attemptController.signal });
+      clearIdleTimer();
+      if (total > 0 && received !== total) {
+        throw new Error(`下载不完整：期望 ${total} 字节，实际 ${received} 字节`);
+      }
+      reportProgress(true);
+      checkCancelled(signal);
+      log(`下载完成：${label}（${received} 字节）`);
+      return destPath;
+    } catch (error) {
+      clearIdleTimer();
+      fs.rmSync(destPath, { force: true });
+      checkCancelled(signal);
+      lastError = attemptController.signal.aborted && attemptController.signal.reason instanceof Error
+        ? attemptController.signal.reason
+        : error;
+      if (attempt >= attempts || error?.noRetry) throw lastError;
+      log(`下载中断，准备第 ${attempt + 1} 次重试：${lastError.message}`);
     }
-    reportProgress(true);
-    checkCancelled(signal);
-    log(`下载完成：${label}（${received} 字节）`);
-    return destPath;
-  } catch (error) {
-    fs.rmSync(destPath, { force: true });
-    checkCancelled(signal);
-    throw error;
   }
+  throw lastError;
 }
 
 function killChildTree(child, platform = process.platform) {

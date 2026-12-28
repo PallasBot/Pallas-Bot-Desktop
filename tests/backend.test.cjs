@@ -153,3 +153,48 @@ test("restart retains a process that has not confirmed exit after both signals",
   assert.equal(starts, 1);
   assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
 });
+
+test("gracefulStop exits cleanly without forced kill, and ENOENT/launcher errors are summarized", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pallas-backend-diag-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const child = createFakeChild(7788);
+  let forced = false;
+  const manager = createBackendManager({
+    command: "uv.exe",
+    args: ["run", "pallas", "daemon"],
+    cwd: dir,
+    logFile: path.join(dir, "backend.log"),
+    platform: "win32",
+    spawnImpl: () => child,
+    execFileImpl: (_f, _a, _o, cb) => { forced = true; cb(null, "", ""); },
+    gracefulStop: async () => {
+      child.exitCode = 0;
+      setImmediate(() => child.emit("exit", 0, null));
+    },
+  });
+  manager.start();
+  assert.equal(await manager.stopAndWait(100, 100), true);
+  assert.equal(forced, false);
+
+  const launcherLog = path.join(dir, "bot.log");
+  fs.writeFileSync(launcherLog, "12-28 [ERROR] Traceback\npymongo.errors.ServerSelectionTimeoutError: 127.0.0.1:27017 refused\n");
+  const child2 = createFakeChild(8899);
+  const logFile2 = path.join(dir, "backend2.log");
+  const manager2 = createBackendManager({
+    command: "uv",
+    cwd: dir,
+    logFile: logFile2,
+    spawnImpl: () => child2,
+  });
+  manager2.start();
+  child2.stderr.emit("data", `unified 启动失败，启动器日志 ${launcherLog}\n`);
+  child2.exitCode = 1;
+  child2.emit("exit", 1, null);
+  assert.match(manager2.getStatus().lastError, /ServerSelectionTimeoutError/);
+
+  const child3 = createFakeChild(null);
+  const manager3 = createBackendManager({ command: "uv", cwd: dir, logFile: path.join(dir, "b3.log"), spawnImpl: () => child3 });
+  manager3.start();
+  child3.emit("error", Object.assign(new Error("spawn uv ENOENT"), { code: "ENOENT" }));
+  assert.match(manager3.getStatus().lastError, /未找到 uv/);
+});

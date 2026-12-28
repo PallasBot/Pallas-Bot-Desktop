@@ -19,7 +19,7 @@ function desktop(t, env = {}) {
     requestSingleInstanceLock: () => true, whenReady: () => new Promise(() => {}),
     on: (name, fn) => { events[name] = fn; }, quit: t.mock.fn(), setLoginItemSettings: t.mock.fn(),
   };
-  const electron = { app, Menu: { buildFromTemplate: items => items },
+  const electron = { app, net: {}, Menu: { buildFromTemplate: items => items },
     dialog: { showOpenDialog: async () => ({ filePaths: [root] }) } };
   const config = resolveConfig({ argv: [], env: {}, userDataDir: root });
   const context = vm.createContext({
@@ -63,6 +63,25 @@ test("health checks require 2xx", async t => {
     context.fetch = async () => ({ status });
     assert.equal(await run("checkHealth()"), status === 204);
   }
+});
+
+test("health checks wait when console frontend returns 503 and setupFetch prefers Electron net.fetch", async t => {
+  const { run, context } = desktop(t);
+  context.fetch = async (url) => {
+    if (String(url).endsWith("/api/health")) {
+      return { status: 200, json: async () => ({ ok: true, console: { version: "", pallas_webui_dev_mode: false } }) };
+    }
+    return { status: 503 };
+  };
+  assert.equal(await run("checkHealth()"), false);
+  assert.match(run("healthMessage"), /前端/);
+
+  const netFetch = t.mock.fn(async () => ({ ok: true }));
+  context.electronNet = { fetch: netFetch };
+  run("net.fetch = electronNet.fetch");
+  const fetcher = await run('setupFetch(null, "")');
+  await fetcher("https://example.test", {});
+  assert.equal(netFetch.mock.callCount(), 1);
 });
 
 test("portable login uses the outer executable and disables incomplete portable setups", t => {

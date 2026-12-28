@@ -123,6 +123,18 @@ test("uses registry candidate on Windows after manifests", () => {
     });
     assert.equal(found.source, "registry");
     assert.equal(found.backendDir, path.resolve(registryDir));
+
+    const appDir = makeInstallDir(root, "co-located");
+    const fromApp = detectBackendInstallation({
+      platform: "win32",
+      env: {},
+      homeDir: path.join(root, "home"),
+      appDir,
+      manifestPaths: [],
+      readRegistry: () => "",
+    });
+    assert.equal(fromApp.source, "app-dir");
+    assert.equal(fromApp.backendDir, path.resolve(appDir));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

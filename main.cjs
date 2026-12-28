@@ -12,6 +12,7 @@ const {
   session,
   shell,
 } = require("electron");
+const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const { Readable } = require("node:stream");
@@ -22,7 +23,7 @@ const {
   setupStatus, trustedSetupSender, validateBackendDir, validateSetupChoice, validateSetupOptions,
 } = require("./lib/first-run.cjs");
 const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, pathKey, pendingSyncDirs, resolveLayout, runInstall } = require("./installer/bootstrap.cjs");
-const { buildHealthUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
+const { buildHealthUrl, normalizeConsoleUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
 const { createBackendManager } = require("./lib/backend.cjs");
 const { checkForDesktopUpdate } = require("./lib/updater.cjs");
 const {
@@ -157,12 +158,30 @@ function setupBackendManager() {
   if (path.isAbsolute(config.backendCommand) && /^uv(?:\.exe)?$/i.test(path.basename(config.backendCommand))) {
     env.PATH = [path.dirname(config.backendCommand), process.env.PATH].filter(Boolean).join(path.delimiter);
   }
+  const isManagedDaemon =
+    process.platform === "win32" &&
+    Boolean(config.backendCommand) &&
+    Boolean(config.backendCwd) &&
+    Array.isArray(config.backendArgs) &&
+    config.backendArgs.includes("pallas") &&
+    config.backendArgs.includes("daemon");
+  const gracefulStop = isManagedDaemon
+    ? () => new Promise((resolve) => {
+        execFile(
+          config.backendCommand,
+          ["run", "pallas", "stop"],
+          { cwd: config.backendCwd, env: { ...process.env, ...env }, windowsHide: true, timeout: 4000 },
+          () => resolve(),
+        );
+      })
+    : null;
   backend = createBackendManager({
     command: config.backendCommand,
     args: config.backendArgs,
     cwd: config.backendCwd,
     env,
     logFile: path.join(logDir, "backend.log"),
+    gracefulStop,
     canStart: () => !quitting && !shutdownInProgress,
     onStatus: () => {
       trayMenuDirty = true;
@@ -173,14 +192,35 @@ function setupBackendManager() {
   trayMenuDirty = true;
 }
 
+function commandExistsOnPath(command) {
+  if (!command) return false;
+  if (path.isAbsolute(command)) return fs.existsSync(command);
+  const dirs = String(process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const names = process.platform === "win32" && !/\.(?:exe|cmd|bat)$/i.test(command)
+    ? [`${command}.exe`, `${command}.cmd`, command]
+    : [command];
+  for (const dir of dirs) {
+    for (const name of names) {
+      try {
+        if (fs.statSync(path.join(dir, name)).isFile()) return true;
+      } catch {
+        /* continue */
+      }
+    }
+  }
+  return false;
+}
+
 async function resolveDetectedBackend({ explicitCwd = config.backendCwd, force = false } = {}) {
   if (detectionAttempted && !force) return detection;
   detectionAttempted = true;
+  const appDir = app?.isPackaged && process.execPath ? path.dirname(process.execPath) : "";
   let found = detectBackendInstallation({
     platform: process.platform,
     env: process.env,
     homeDir: os.homedir(),
     explicitCwd: explicitCwd || "",
+    appDir,
   });
   if (found && !explicitCwd && !config.backendCommand && !config.localBackendOverride && setupPending() &&
       pathKey(found.backendDir) === pathKey(installLayout.backendDir)) {
@@ -208,7 +248,8 @@ async function resolveDetectedBackend({ explicitCwd = config.backendCwd, force =
       config.backendArgs = [...found.backendArgs];
     } else {
       const launch = defaultBackendLaunch();
-      config.backendCommand = launch.command;
+      const bundledUv = installLayout?.uvDir ? findUvBinary(installLayout.uvDir) : "";
+      config.backendCommand = !commandExistsOnPath(launch.command) && bundledUv ? bundledUv : launch.command;
       config.backendArgs = [...launch.args];
     }
     autoDetectedCommand = true;
@@ -217,6 +258,35 @@ async function resolveDetectedBackend({ explicitCwd = config.backendCwd, force =
   setupBackendManager();
   sendStatus();
   return found;
+}
+
+let frontendWaitStartedAt = 0;
+
+async function isConsoleFrontendPending(response, signal) {
+  if (config?.smokeTest || typeof response?.json !== "function") return false;
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    return false;
+  }
+  if (!payload || typeof payload !== "object" || !payload.console) return false;
+  if (payload.console.version || payload.console.pallas_webui_dev_mode) {
+    frontendWaitStartedAt = 0;
+    return false;
+  }
+  try {
+    const uiRes = await fetch(config.consoleUrl, { method: "GET", redirect: "follow", signal });
+    if (uiRes.status !== 503) {
+      frontendWaitStartedAt = 0;
+      return false;
+    }
+    if (!frontendWaitStartedAt) frontendWaitStartedAt = Date.now();
+    // Wait up to 30s for background WebUI bootstrap, then let the page show backend guidance.
+    return Date.now() - frontendWaitStartedAt < 30000;
+  } catch {
+    return false;
+  }
 }
 
 async function checkHealth() {
@@ -234,6 +304,10 @@ async function checkHealth() {
       signal: controller.signal,
     });
     if (response.status >= 200 && response.status < 300) {
+      if (await isConsoleFrontendPending(response, controller.signal)) {
+        healthMessage = "后端已启动，正在等待控制台前端就绪";
+        return false;
+      }
       healthMessage = "";
       return true;
     }
@@ -464,11 +538,26 @@ function setAutoLaunch(openAtLogin) {
   app.setLoginItemSettings(file ? { openAtLogin, path: file } : { openAtLogin });
 }
 
+function backendLogsDir() {
+  const targetDir = config?.backendCwd || installLayout?.backendDir || "";
+  if (!targetDir) return "";
+  for (const rel of [path.join("data", "pallas_unified", "logs"), path.join("data", "bot"), "data"]) {
+    const full = path.join(targetDir, rel);
+    try {
+      if (fs.statSync(full, { throwIfNoEntry: false })?.isDirectory()) return full;
+    } catch {
+      /* ignore */
+    }
+  }
+  return "";
+}
+
 function updateTrayMenu() {
   if (!tray) return;
   const backendStatus = backend?.getStatus();
   const managed = Boolean(backendStatus?.managed);
   const targetDir = config?.backendCwd || installLayout?.backendDir || "";
+  const backendLogDir = backendLogsDir();
   let backendDirExists = false;
   try {
     backendDirExists = fs.statSync(targetDir, { throwIfNoEntry: false })?.isDirectory() ?? false;
@@ -494,7 +583,7 @@ function updateTrayMenu() {
     },
     {
       label: "重启托管后端",
-      enabled: managed && !setupTask,
+      enabled: managed && !setupTask && (Boolean(backendStatus?.running) || !consoleReady),
       click: () => {
         void restartBackend();
       },
@@ -513,7 +602,12 @@ function updateTrayMenu() {
       click: () => { void shell.openPath(targetDir); },
     },
     {
-      label: "打开日志目录",
+      label: "打开后端日志目录",
+      enabled: Boolean(backendLogDir),
+      click: () => { void shell.openPath(backendLogDir); },
+    },
+    {
+      label: "打开桌面日志目录",
       click: () => {
         fs.mkdirSync(logDir, { recursive: true });
         void shell.openPath(logDir);
@@ -768,9 +862,17 @@ function proxyFetch(proxySession, proxy, url, { headers, signal }) {
 }
 
 async function setupFetch(proxySession, proxyUrl) {
-  if (!proxyUrl) return globalThis.fetch;
+  if (!proxyUrl) {
+    if (net && typeof net.fetch === "function") {
+      return (url, options) => net.fetch(url, options);
+    }
+    return globalThis.fetch;
+  }
   const proxy = new URL(proxyUrl);
-  await proxySession.setProxy({ mode: "fixed_servers", proxyRules: proxy.origin });
+  const proxyRules = proxy.protocol === "socks5:" || proxy.protocol === "socks5h:"
+    ? `socks5://${proxy.host}`
+    : proxy.origin;
+  await proxySession.setProxy({ mode: "fixed_servers", proxyRules });
   await proxySession.forceReloadProxyConfig();
   return (url, options) => proxyFetch(proxySession, proxy, url, options);
 }
@@ -916,6 +1018,50 @@ function registerIpcHandlers() {
   });
   ipcMain.handle("desktop:restart-backend", () => restartBackend());
   ipcMain.handle("desktop:select-backend-dir", () => chooseBackendDir());
+  ipcMain.handle("desktop:set-console-url", async (event, rawUrl) => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL) || setupTask) {
+      return { ok: false, error: "当前无法修改控制台地址。" };
+    }
+    const text = String(rawUrl ?? "").trim();
+    if (!text) return { ok: false, error: "请填写控制台地址。" };
+    let candidate = text;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) candidate = `http://${candidate}`;
+    let parsed;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      return { ok: false, error: "控制台地址格式无效，例如 http://127.0.0.1:8088/pallas/" };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { ok: false, error: "控制台地址仅支持 http:// 或 https://。" };
+    }
+    const normalized = normalizeConsoleUrl(candidate);
+    try {
+      updateSettingsFile(config.settingsPath, { consoleUrl: normalized });
+    } catch (error) {
+      log(`save consoleUrl failed: ${error?.message || error}`);
+      return { ok: false, error: error.message };
+    }
+    setConsoleUrl(normalized);
+    setSetup(null);
+    consoleReady = false;
+    log(`updated consoleUrl to ${normalized}`);
+    sendStatus();
+    void ensureConsole({ force: true });
+    return { ok: true, consoleUrl: normalized };
+  });
+  ipcMain.handle("desktop:open-backend-logs", async () => {
+    const dir = backendLogsDir();
+    if (!dir) return { ok: false, error: "尚未找到后端日志目录。" };
+    try {
+      const error = await shell.openPath(dir);
+      if (!error) return { ok: true };
+      log(`unable to open backend logs: ${error}`);
+    } catch (error) {
+      log(`unable to open backend logs: ${error?.message || error}`);
+    }
+    return { ok: false, error: "无法打开后端日志目录。" };
+  });
   ipcMain.handle("desktop:open-logs", async () => {
     try {
       fs.mkdirSync(logDir, { recursive: true });

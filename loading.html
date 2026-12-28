@@ -275,7 +275,7 @@
               </label>
               <label>控制台端口<input id="console-port" type="number" min="1024" max="65535" required value="8088" /></label>
               <label class="span-columns" hidden>自定义镜像地址<input id="index-url" placeholder="https://example.com/simple/" /></label>
-              <label class="span-columns">HTTP / HTTPS 代理（选填）<input id="proxy" type="password" autocomplete="off" placeholder="http://127.0.0.1:7890" /></label>
+              <label class="span-columns">代理地址（选填，支持 HTTP / SOCKS5）<input id="proxy" type="text" autocomplete="off" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7890" /></label>
               <label class="span-columns">GitHub 下载加速前缀（选填）<input id="github" placeholder="https://example.com/" /></label>
               <div>后端安装目录<div id="setup-dir"></div></div>
               <button id="change-dir" type="button">更改…</button>
@@ -290,8 +290,18 @@
           <button type="button" id="select-dir">选择已有后端目录</button>
         </div>
         <p id="setup-note" hidden>首次启动需联网下载牛牛和运行依赖，可能需要几分钟。完成后将自动打开控制台。</p>
+        <details id="connect-url-box" style="margin-top: 14px;" hidden>
+          <summary style="cursor: pointer; font-size: 13px; color: var(--muted);">连接其他控制台地址</summary>
+          <form id="connect-url-form" class="db-fields" style="margin-block: 10px 0;">
+            <label class="span-columns">控制台地址
+              <input id="custom-console-url" type="url" placeholder="http://127.0.0.1:8088/pallas/" required />
+            </label>
+            <button type="submit" id="connect-url-submit">连接此地址</button>
+          </form>
+        </details>
         <div class="utility" aria-label="辅助操作">
           <button type="button" id="restart-backend" disabled>重启托管后端</button>
+          <button type="button" id="open-backend-logs" hidden>打开后端日志</button>
           <button type="button" id="open-logs">打开日志</button>
           <button type="button" id="quit">退出</button>
         </div>
@@ -310,8 +320,14 @@
       const retryBtn = document.getElementById("retry");
       const selectDirBtn = document.getElementById("select-dir");
       const restartBtn = document.getElementById("restart-backend");
+      const backendLogsBtn = document.getElementById("open-backend-logs");
       const logsBtn = document.getElementById("open-logs");
       const quitBtn = document.getElementById("quit");
+      const connectUrlBox = document.getElementById("connect-url-box");
+      const connectUrlForm = document.getElementById("connect-url-form");
+      const customConsoleUrl = document.getElementById("custom-console-url");
+      const connectUrlSubmit = document.getElementById("connect-url-submit");
+      let detectedExistingPallasPort = false;
 
       const connectionInfo = document.getElementById("connection-info");
       const setupForm = document.getElementById("setup-form");
@@ -351,15 +367,25 @@
         const generation = ++portGeneration;
         clearTimeout(portTimer);
         portMessage.hidden = true;
-        if (!consolePort.validity.valid) return;
+        detectedExistingPallasPort = false;
+        if (!consolePort.validity.valid) {
+          render();
+          return;
+        }
         const port = consolePort.value;
         portTimer = setTimeout(async () => {
           const result = await host.checkSetupPort(port).catch(() => null);
-          if (generation !== portGeneration || !result?.ok || result.state === "free") return;
+          if (generation !== portGeneration || !result?.ok) return;
+          detectedExistingPallasPort = result.state === "pallas";
+          if (result.state === "free") {
+            render();
+            return;
+          }
           const conflict = consolePort.readOnly ? "请先释放该端口，或修改已有后端配置。" : "请在网络与高级选项中更换端口。";
           setText(portMessage, result.state === "pallas" ? `端口 ${port} 已有 Pallas 控制台，将直接连接。` :
             `端口 ${port} 已被其他程序占用。${conflict}`);
           portMessage.hidden = false;
+          render();
         }, 250);
       }
 
@@ -455,19 +481,24 @@
         dbChoice.hidden = Boolean(setup?.reuseConfig);
         dbChoice.disabled = settingUp || Boolean(busy) || dbChoice.hidden;
         if (!setupVisible) dbPassword.value = proxy.value = "";
-        setText(setupBtn, settingUp ? "正在准备…" : setup?.phase === "error" ? "重试准备" : "准备并启动");
+        setText(setupBtn, settingUp ? "正在准备…" : detectedExistingPallasPort ? "直接连接控制台" : setup?.phase === "error" ? "重试准备" : "准备并启动");
         setText(urlEl, status?.consoleUrl || "—");
         setText(dirEl, status?.backendDir || "尚未选择");
         setText(modeEl, !status ? "—" : backend.managed
           ? (backend.running ? "桌面应用托管 · 运行中" : "桌面应用托管 · 未运行")
           : "后端由外部启动");
         setText(metaEl, status?.appVersion ? `v${status.appVersion}` : "");
+        connectUrlBox.hidden = !host?.setConsoleUrl || settingUp || Boolean(status?.consoleReady);
+        if (!connectUrlBox.hidden && !customConsoleUrl.value && status?.consoleUrl) {
+          customConsoleUrl.value = status.consoleUrl;
+        }
+        backendLogsBtn.hidden = !status?.backendDir;
         restartBtn.hidden = setupVisible && !backend.managed;
-        restartBtn.disabled = !host || !backend.managed;
+        restartBtn.disabled = !host || !backend.managed || (Boolean(status?.consoleReady) && !backend.running);
         restartBtn.title = backend.managed ? "" : "外部启动的后端请在原终端重启";
 
-        for (const el of [retryBtn, selectDirBtn, restartBtn, logsBtn, quitBtn]) {
-          el.setAttribute("aria-disabled", String(!host || Boolean((busy && el !== quitBtn && el !== logsBtn) || (settingUp && el !== logsBtn))));
+        for (const el of [retryBtn, selectDirBtn, restartBtn, backendLogsBtn, logsBtn, quitBtn]) {
+          el.setAttribute("aria-disabled", String(!host || Boolean((busy && el !== quitBtn && el !== logsBtn && el !== backendLogsBtn) || (settingUp && el !== logsBtn && el !== backendLogsBtn))));
         }
         const chooseFirst = status?.detectionSource === "none" && !backend.managed && !status?.consoleReady;
         selectDirBtn.classList.toggle("primary", Boolean(chooseFirst && !setupVisible));
@@ -571,8 +602,14 @@
       retryBtn.addEventListener("click", () => void run(retryBtn, "正在重新检查后端", () => host.retry()));
       selectDirBtn.addEventListener("click", () => void run(selectDirBtn, "正在选择安装目录", () => host.selectBackendDir()));
       restartBtn.addEventListener("click", () => void run(restartBtn, "正在重启托管后端", () => host.restartBackend()));
+      backendLogsBtn.addEventListener("click", () => void run(backendLogsBtn, "", () => host.openBackendLogs()));
       logsBtn.addEventListener("click", () => void run(logsBtn, "", () => host.openLogs()));
       quitBtn.addEventListener("click", () => void run(quitBtn, "", () => host.quit()));
+      connectUrlForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (!host?.setConsoleUrl) return;
+        void run(connectUrlSubmit, "正在切换控制台地址", () => host.setConsoleUrl(customConsoleUrl.value));
+      });
 
       if (host) {
         host.onBackendStatus(render);

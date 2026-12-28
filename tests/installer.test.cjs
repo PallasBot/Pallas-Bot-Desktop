@@ -821,3 +821,53 @@ test("process output is scrubbed before buffer and error tail truncation", async
     return true;
   });
 });
+
+test("downloadFile retries after idle timeout and resolvePallasRelease rewrites redirect URL with mirror", async (t) => {
+  const dir = makeTemp(t, "retry-");
+  const dest = path.join(dir, "sample.bin");
+  let attempts = 0;
+  await bootstrap.downloadFile("https://example.test/sample.bin", dest, {
+    idleTimeoutMs: 40,
+    maxAttempts: 2,
+    fetchImpl: async (_url, { signal }) => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-length": "5" }),
+          body: new ReadableStream({
+            start(controller) {
+              signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-length": "5" }),
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("hello"));
+            controller.close();
+          },
+        }),
+      };
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.equal(fs.readFileSync(dest, "utf8"), "hello");
+
+  const seenUrls = [];
+  const release = await bootstrap.resolvePallasRelease({
+    network: { githubMirror: "https://mirror.example/" },
+    fetchImpl: async (url) => {
+      seenUrls.push(url);
+      if (url.includes("api.github.com")) return { ok: false, status: 403 };
+      return { ok: true, status: 200, url: "https://mirror.example/https://github.com/PallasBot/Pallas-Bot/releases/tag/v4.8.3" };
+    },
+  });
+  assert.equal(release.tag, "v4.8.3");
+  assert.ok(seenUrls.some((u) => u.startsWith("https://mirror.example/https://github.com/")));
+});

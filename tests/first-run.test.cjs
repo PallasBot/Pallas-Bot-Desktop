@@ -182,3 +182,21 @@ test("proxy username and password are scrubbed in raw and decoded form", () => {
   const network = { proxyUrl: "http://alice%40org:p%40ss@localhost" };
   assert.equal(scrubSetupLog("alice%40org alice@org p%40ss p@ss", null, network), Array(4).fill("[已隐藏]").join(" "));
 });
+
+test("Windows rejects overly long backend paths, accepts socks5 proxy, and tolerates quoted or bad legacy ports", t => {
+  const fs = require("node:fs");
+  const { validateBackendDir, existingConsolePort } = require("../lib/first-run.cjs");
+  const { inspectExistingBackend } = require("../installer/bootstrap.cjs");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "win-edge-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = path.join(root, "app");
+  fs.mkdirSync(app);
+  const longDir = path.join(root, "a".repeat(60), "b".repeat(60));
+  assert.throws(() => validateBackendDir(longDir, app, inspectExistingBackend, { platform: "win32" }), /路径过长/);
+  assert.equal(validateNetworkOptions({ proxyUrl: "socks5://127.0.0.1:7890" }).proxyUrl, "socks5://127.0.0.1:7890");
+
+  fs.mkdirSync(path.join(root, "config"));
+  fs.writeFileSync(path.join(root, "config", "pallas.toml"), '[bootstrap]\nport = "9096"\n');
+  fs.writeFileSync(path.join(root, ".env"), "PORT=invalid\n");
+  assert.equal(existingConsolePort(root), 9096);
+});
