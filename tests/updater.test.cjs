@@ -186,3 +186,45 @@ test("matches Windows setup and portable assets with trusted URLs and SHA256SUMS
   assert.equal(parseSha256Sums(sumsText, "Pallas-Bot-Portable-0.3.0-x64.exe"), hashB);
   assert.equal(parseSha256Sums(sumsText, "other.exe"), "");
 });
+
+test("falls back to releases.atom + SHA256SUMS.txt when GitHub API is rate limited (403/429)", async () => {
+  const hash = "c".repeat(64);
+  const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry><link rel="alternate" type="text/html" href="https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.0-beta.2"/></entry>
+      <entry><link rel="alternate" type="text/html" href="https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.0-beta.1"/></entry>
+    </feed>`;
+
+  const update = await checkForDesktopUpdate({
+    currentVersion: "0.3.0-beta.1",
+    platform: "win32",
+    arch: "x64",
+    installMode: "nsis",
+    fetchImpl: async (url) => {
+      if (url.includes("api.github.com")) return { ok: false, status: 403 };
+      if (url.endsWith("/releases.atom")) return { ok: true, status: 200, text: async () => atomXml };
+      if (url.endsWith("/SHA256SUMS.txt")) {
+        return { ok: true, status: 200, text: async () => `${hash}  Pallas-Bot-Setup-0.3.0-beta.2-x64.exe\n` };
+      }
+      return { ok: false, status: 404 };
+    },
+  });
+  assert.equal(update.hasUpdate, true);
+  assert.equal(update.tag, "v0.3.0-beta.2");
+  assert.equal(update.asset.name, "Pallas-Bot-Setup-0.3.0-beta.2-x64.exe");
+  assert.equal(update.asset.sha256, hash);
+
+  // Bare tag without published SHA256SUMS.txt is ignored
+  const unbuilt = await checkForDesktopUpdate({
+    currentVersion: "0.3.0-beta.1",
+    platform: "win32",
+    arch: "x64",
+    installMode: "nsis",
+    fetchImpl: async (url) => {
+      if (url.includes("api.github.com")) return { ok: false, status: 429 };
+      if (url.endsWith("/releases.atom")) return { ok: true, status: 200, text: async () => atomXml };
+      return { ok: false, status: 404 };
+    },
+  });
+  assert.deepEqual(unbuilt, { hasUpdate: false });
+});
