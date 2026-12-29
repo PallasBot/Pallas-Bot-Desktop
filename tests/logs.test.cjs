@@ -16,6 +16,13 @@ test("resolves desktop, backend, install and bot runtime log sources", (t) => {
   fs.mkdirSync(backendDir, { recursive: true });
   fs.writeFileSync(path.join(logDir, "desktop.log"), "desktop\n");
   fs.writeFileSync(path.join(backendDir, "bot.log"), "bot\n");
+  const current = path.join(backendDir, "bot.log");
+  const old = path.join(backendDir, "z-old.log");
+  const directory = path.join(backendDir, "directory.log");
+  fs.writeFileSync(old, "old\n");
+  fs.utimesSync(old, 1, 1);
+  fs.mkdirSync(directory);
+  const stat = t.mock.method(fs, "statSync");
 
   const sources = resolveLogSources({ logDir, installLogFile: path.join(root, "install.log"), backendLogsDir: backendDir });
   assert.deepEqual(sources.map((source) => source.id), ["backend", "desktop", "install", "bot-runtime"]);
@@ -23,6 +30,9 @@ test("resolves desktop, backend, install and bot runtime log sources", (t) => {
   assert.equal(sources[1].size, 8);
   assert.equal(sources[2].exists, false);
   assert.equal(sources[3].filePath, path.join(backendDir, "bot.log"));
+  for (const candidate of [current, old, directory]) {
+    assert.equal(stat.mock.calls.filter(call => call.arguments[0] === candidate).length, 1);
+  }
 });
 
 test("reads an initial tail and then incremental chunks by byte offset", (t) => {
@@ -52,6 +62,13 @@ test("resets a stale offset and reports missing files safely", (t) => {
   assert.equal(reset.exists, true);
   assert.equal(reset.reset, true);
   assert.deepEqual(reset.lines, ["current"]);
+
+  fs.writeFileSync(file, "old line\nsecond\nthird\n");
+  const truncated = readLogChunk(file, { offset: 0, maxBytes: 15, maxLines: 1 });
+  assert.equal(truncated.reset, true);
+  assert.equal(truncated.truncated, true);
+  assert.deepEqual(truncated.lines, ["third"]);
+  assert.equal(truncated.offset, truncated.size);
 
   fs.rmSync(file);
   assert.deepEqual(readLogChunk(file, { offset: null }), {

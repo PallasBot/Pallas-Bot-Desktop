@@ -113,6 +113,8 @@
 
 .log-line {
   display: grid;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 20px;
   grid-template-columns: 52px minmax(0, 1fr);
   min-height: 20px;
   padding-right: 14px;

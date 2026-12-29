@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { DesktopSettings, DesktopStatus, Result } from "./types/desktop";
 
 export const host = window.pallasDesktopHost;
@@ -25,7 +25,7 @@ function useFeedback() {
     [],
   );
 
-  async function run(action: Action, label = "", success = "") {
+  const run = useCallback(async (action: Action, label = "", success = "") => {
     if (label) setBusy(label);
     setError("");
     try {
@@ -44,11 +44,11 @@ function useFeedback() {
     } finally {
       if (label) setBusy("");
     }
-  }
+  }, []);
 
-  function save(patch: Partial<DesktopSettings>) {
-    return run(() => host.updateDesktopSettings(patch), "", "桌面设置已保存");
-  }
+  const save = useCallback((patch: Partial<DesktopSettings>) => (
+    run(() => host.updateDesktopSettings(patch), "", "桌面设置已保存")
+  ), [run]);
 
   return { notice, error, busy, run, save };
 }
@@ -105,18 +105,24 @@ export function useDesktop() {
 
 export function DesktopProvider({ children }: { children: React.ReactNode }) {
   const { status, failure } = useStatus();
-  const feedback = useFeedback();
-  if (!status) {
+  const { notice, error, busy, run, save } = useFeedback();
+  const value = useMemo<Desktop | null>(() => status && ({
+    status,
+    notice,
+    error,
+    busy,
+    run,
+    save,
+    locked: Boolean(busy || status.componentUpdate?.running || status.setup?.phase === "running"),
+  }), [status, notice, error, busy, run, save]);
+  if (!value) {
     return (
       <div className="placeholder" role="status">
         {failure || "正在读取桌面状态…"}
       </div>
     );
   }
-  const locked = Boolean(
-    feedback.busy || status.componentUpdate?.running || status.setup?.phase === "running",
-  );
   return (
-    <DesktopContext.Provider value={{ ...feedback, status, locked }}>{children}</DesktopContext.Provider>
+    <DesktopContext.Provider value={value}>{children}</DesktopContext.Provider>
   );
 }

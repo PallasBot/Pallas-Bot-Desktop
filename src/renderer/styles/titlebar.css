@@ -61,6 +61,7 @@
 }
 
 .connection i {
+  position: relative;
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -79,13 +80,23 @@
   color: var(--primary);
 }
 
-.connection:is([data-state="已连接"], [data-state="启动中"], [data-state="准备中"]) i {
+.connection:is([data-state="已连接"], [data-state="启动中"], [data-state="准备中"]) i::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
   animation: breathe 2.4s ease-in-out infinite;
 }
 
 @keyframes breathe {
+  0%, 100% {
+    opacity: 0;
+    transform: scale(1);
+  }
   50% {
-    box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 16%, transparent);
+    opacity: 0.16;
+    transform: scale(2.33);
   }
 }
 

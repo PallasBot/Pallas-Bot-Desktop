@@ -5,10 +5,11 @@ directories:
   buildResources: assets
 files:
   - main.cjs
+  - main/**/*
   - preload.cjs
   - dist-renderer/**/*
   - lib/**/*
-  - assets/**/*
+  - assets/icon.png
   - installer/bootstrap.cjs
 win:
   target:

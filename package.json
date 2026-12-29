@@ -9,7 +9,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test tests/*.test.cjs",
-    "check": "node --check main.cjs && node --check preload.cjs && node --check lib/config.cjs && node --check lib/backend.cjs && node --check lib/detect.cjs && node --check lib/first-run.cjs && node --check installer/bootstrap.cjs && node --check lib/updater.cjs && node --check lib/logs.cjs && node --check lib/startup-preview.cjs",
+    "check": "node --check main.cjs && node --check main/backend-service.cjs && node --check main/ipc.cjs && node --check main/setup-service.cjs && node --check main/state.cjs && node --check main/status.cjs && node --check main/tray-menu.cjs && node --check main/window-view.cjs && node --check preload.cjs && node --check lib/config.cjs && node --check lib/backend.cjs && node --check lib/detect.cjs && node --check lib/first-run.cjs && node --check installer/bootstrap.cjs && node --check lib/updater.cjs && node --check lib/logs.cjs && node --check lib/startup-preview.cjs",
     "pack": "npm run build:ui && electron-builder --dir",
     "dist": "npm run build:ui && electron-builder",
     "dist:win": "npm run build:ui && electron-builder --win",
@@ -26,13 +26,11 @@
     "@vitejs/plugin-react": "^6.4.0",
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"
-  },
-  "dependencies": {
-    "lucide-react": "^1.96.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
   }
 }

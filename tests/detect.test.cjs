@@ -2,13 +2,16 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const childProcess = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const {
   detectBackendInstallation,
+  detectBackendInstallAsync,
   isPallasBotDir,
   manifestPathsFor,
+  readWindowsRegistryInstallDirAsync,
 } = require("../lib/detect.cjs");
 
 function makeInstallDir(root, name) {
@@ -17,6 +20,55 @@ function makeInstallDir(root, name) {
   fs.writeFileSync(path.join(dir, "pyproject.toml"), "[project]\nname = \"pallas-bot\"\n");
   return dir;
 }
+
+test("async Windows detection queries the registry only after settings, env and manifests", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pallas-detect-async-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const explicitCwd = makeInstallDir(root, "settings");
+  const envDir = makeInstallDir(root, "env");
+  const manifestDir = makeInstallDir(root, "manifest");
+  const registryDir = makeInstallDir(root, "registry");
+  const appDir = makeInstallDir(root, "app");
+  const manifestFile = path.join(root, "install.json");
+  fs.writeFileSync(manifestFile, JSON.stringify({ installDir: manifestDir, command: "uv" }));
+  const readRegistryAsync = t.mock.fn(async () => registryDir);
+  const options = {
+    platform: "win32", env: {}, homeDir: root, appDir, manifestPaths: [manifestFile], readRegistryAsync,
+  };
+  const customEnv = { PALLAS_BOT_HOME: envDir };
+  assert.equal((await detectBackendInstallAsync({ ...options, explicitCwd, env: customEnv })).source, "settings");
+  assert.equal((await detectBackendInstallAsync({ ...options, env: customEnv })).source, "env");
+  assert.equal((await detectBackendInstallAsync(options)).backendCommand, "uv");
+  assert.equal(readRegistryAsync.mock.callCount(), 0);
+  const withoutManifest = { ...options, manifestPaths: [] };
+  assert.deepEqual(await detectBackendInstallAsync(withoutManifest), {
+    source: "registry", backendDir: registryDir, backendCommand: "", backendArgs: [],
+  });
+  assert.equal(readRegistryAsync.mock.callCount(), 1);
+  assert.equal((await detectBackendInstallAsync({ ...withoutManifest, platform: "linux" })).source, "app-dir");
+  assert.equal(await readWindowsRegistryInstallDirAsync({ platform: "linux", readRegistryAsync }), "");
+  assert.equal(readRegistryAsync.mock.callCount(), 1);
+});
+
+test("async registry lookup uses timed execFile queries in value order", async (t) => {
+  const exec = t.mock.method(childProcess, "execFile", (file, args, options, callback) => {
+    assert.equal(file, "reg");
+    assert.equal(options.timeout, 1500);
+    assert.equal(options.windowsHide, true);
+    setImmediate(() => {
+      if (args[3] === "InstallDir") callback(new Error("value missing"));
+      else callback(null, "    BackendDir    REG_SZ    C:\\Pallas Bot\r\n");
+    });
+    return {};
+  });
+  assert.equal(await readWindowsRegistryInstallDirAsync({ platform: "linux" }), "");
+  assert.equal(exec.mock.callCount(), 0);
+  assert.equal(await readWindowsRegistryInstallDirAsync({ platform: "win32" }), "C:\\Pallas Bot");
+  assert.deepEqual(exec.mock.calls.map(call => call.arguments[1]), [
+    ["query", "HKCU\\Software\\PallasBot", "/v", "InstallDir"],
+    ["query", "HKCU\\Software\\PallasBot", "/v", "BackendDir"],
+  ]);
+});
 
 test("validates Pallas-Bot installation markers", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pallas-detect-"));

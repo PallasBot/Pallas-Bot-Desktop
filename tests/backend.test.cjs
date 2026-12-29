@@ -177,7 +177,7 @@ test("gracefulStop exits cleanly without forced kill, and ENOENT/launcher errors
   assert.equal(forced, false);
 
   const launcherLog = path.join(dir, "bot.log");
-  fs.writeFileSync(launcherLog, "12-28 [ERROR] Traceback\npymongo.errors.ServerSelectionTimeoutError: 127.0.0.1:27017 refused\n");
+  fs.writeFileSync(launcherLog, "旧日志\n".repeat(4000) + "12-28 [ERROR] Traceback\npymongo.errors.ServerSelectionTimeoutError: 127.0.0.1:27017 refused\n");
   const child2 = createFakeChild(8899);
   const logFile2 = path.join(dir, "backend2.log");
   const manager2 = createBackendManager({
@@ -187,7 +187,13 @@ test("gracefulStop exits cleanly without forced kill, and ENOENT/launcher errors
     spawnImpl: () => child2,
   });
   manager2.start();
+  child2.stdout.emit("data", "filler".repeat(4000) + "\n");
   child2.stderr.emit("data", `unified 启动失败，启动器日志 ${launcherLog}\n`);
+  const originalReadFile = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (file, ...args) => {
+    assert.ok(file !== launcherLog && file !== logFile2, "diagnostics should read only the tail");
+    return originalReadFile(file, ...args);
+  });
   child2.exitCode = 1;
   child2.emit("exit", 1, null);
   assert.match(manager2.getStatus().lastError, /ServerSelectionTimeoutError/);
@@ -205,6 +211,64 @@ test("gracefulStop exits cleanly without forced kill, and ENOENT/launcher errors
   child4.exitCode = 2;
   child4.emit("exit", 2, null);
   assert.match(manager4.getStatus().lastError, /Project virtual environment/);
+});
+
+test("rotates backend logs and closes the descriptor through exit and trailing stderr", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pallas-backend-rotate-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const logFile = path.join(dir, "backend.log");
+  fs.writeFileSync(`${logFile}.1`, "previous backup");
+  const originalOpen = fs.openSync;
+  const originalClose = fs.closeSync;
+  const originalRename = fs.renameSync;
+  const open = new Set();
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    assert.equal(fs.existsSync(dest), false, "existing backup should be removed before Windows-safe rename");
+    return originalRename(src, dest);
+  });
+  const openLog = t.mock.method(fs, "openSync", (file, flags, ...args) => {
+    const fd = originalOpen(file, flags, ...args);
+    if (file === logFile && flags === "a") open.add(fd);
+    return fd;
+  });
+  t.mock.method(fs, "closeSync", fd => {
+    originalClose(fd);
+    open.delete(fd);
+  });
+  const child = createFakeChild();
+  const manager = createBackendManager({ command: "uv", logFile, maxLogBytes: 1024, spawnImpl: () => child });
+  manager.start();
+  child.stdout.emit("data", "before rotation " + "x".repeat(650));
+  assert.equal(open.size, 1);
+  assert.equal(openLog.mock.callCount(), 1);
+  child.stdout.emit("data", "after rotation " + "x".repeat(400));
+  assert.match(fs.readFileSync(`${logFile}.1`, "utf8"), /before rotation/);
+  assert.match(fs.readFileSync(logFile, "utf8"), /after rotation/);
+  child.exitCode = 0;
+  child.emit("exit", 0);
+  assert.equal(open.size, 0);
+  child.stderr.emit("data", "trailing stderr");
+  child.emit("close", 0);
+  assert.match(fs.readFileSync(logFile, "utf8"), /trailing stderr/);
+  assert.equal(open.size, 0);
+});
+
+test("continues writing if another process blocks rotation", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pallas-backend-rotate-busy-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const logFile = path.join(dir, "backend.log");
+  const rename = t.mock.method(fs, "renameSync", () => {
+    throw Object.assign(new Error("file is in use"), { code: "EPERM" });
+  });
+  const child = createFakeChild();
+  const manager = createBackendManager({ command: "uv", logFile, maxLogBytes: 256, spawnImpl: () => child });
+  manager.start();
+  child.stdout.emit("data", "before " + "x".repeat(100));
+  child.stderr.emit("data", "after " + "x".repeat(100));
+  child.exitCode = 0;
+  child.emit("exit", 0);
+  assert.equal(rename.mock.callCount(), 1);
+  assert.match(fs.readFileSync(logFile, "utf8"), /before.*\n.*after/);
 });
 
 test("startup preview is isolated to each process, and stops recording after readiness", async () => {
