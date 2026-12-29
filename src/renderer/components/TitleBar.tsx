@@ -30,8 +30,8 @@ function ConnectionStatus() {
   let label = "待启动";
   if (consoleReady) label = "已连接";
   else if (setup?.phase === "running") label = "准备中";
-  else if (setup?.error || backend.lastError) label = "异常";
-  else if (busy || backend.running) label = "启动中";
+  else if (setup?.error || backend.lastError || status.startup?.phase === "failed") label = "异常";
+  else if (busy || backend.running || (status.startup && status.startup.phase !== "ready")) label = "启动中";
   else if (setup) label = "待配置";
   return (
     <span className="connection" data-state={label}>

@@ -8,6 +8,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from "lucide-react";
+import { StartupPanel } from "../components/StartupPanel";
 import { BackendActions } from "../components/BackendActions";
 import { ChooseBackend, ConnectCard, ErrorBanner, ReturnConsole } from "../components/Connection";
 import { Button } from "../components/ui";
@@ -70,7 +71,7 @@ function ConnectionSummary() {
       : "外部启动";
   return (
     <>
-      <div className="status-summary">
+      {status.startup && status.startup.phase !== "ready" && !status.consoleReady ? <StartupPanel startup={status.startup} /> : <div className="status-summary">
         <span className={`status-icon ${tone || ""}`}>
           <Icon className={Icon === LoaderCircle ? "spin" : ""} />
         </span>
@@ -78,7 +79,7 @@ function ConnectionSummary() {
           <h2>{title}</h2>
           <p>{detail}</p>
         </div>
-      </div>
+      </div>}
       <dl className="summary-grid">
         <div>
           <dt>控制台地址</dt>
@@ -153,7 +154,7 @@ export function HomeView() {
   return (
     <div className="page">
       <h1>启动与连接</h1>
-      <ErrorBanner message={status.backend.managed ? status.backend.lastError : null} />
+      {status.startup?.phase !== "failed" && <ErrorBanner message={status.backend.managed ? status.backend.lastError : null} />}
       <section className="card stack">
         <ConnectionSummary />
         <HomeActions />

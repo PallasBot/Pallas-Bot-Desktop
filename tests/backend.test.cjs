@@ -206,3 +206,67 @@ test("gracefulStop exits cleanly without forced kill, and ENOENT/launcher errors
   child4.emit("exit", 2, null);
   assert.match(manager4.getStatus().lastError, /Project virtual environment/);
 });
+
+test("startup preview is isolated to each process, and stops recording after readiness", async () => {
+  let child = createFakeChild(1001);
+  const manager = createBackendManager({ command: "uv", spawnImpl: () => child });
+  manager.start();
+  child.stdout.emit("data", Buffer.from("first run\n"));
+  assert.deepEqual(manager.getStartupPreview(), ["first run"]);
+  manager.endStartupPreview();
+  child.stdout.emit("data", Buffer.from("runtime traffic\n"));
+  assert.deepEqual(manager.getStartupPreview(), ["first run"]);
+  child.exitCode = 1;
+  child.emit("exit", 1);
+  child = createFakeChild(1002);
+  manager.start();
+  assert.deepEqual(manager.getStartupPreview(), []);
+  child.stderr.emit("data", Buffer.from("new error\n"));
+  child.exitCode = 1;
+  child.emit("exit", 1);
+  assert.deepEqual(manager.getStartupPreview(), ["new error"]);
+});
+
+test("startup preview includes trailing stderr before close without leaking stale process output", () => {
+  let child = createFakeChild(201);
+  const first = child;
+  const manager = createBackendManager({ command: "uv", spawnImpl: () => child });
+  manager.start();
+  first.stderr.emit("data", Buffer.from("last "));
+  first.exitCode = 1;
+  first.emit("exit", 1);
+  first.stderr.emit("data", Buffer.from("line"));
+  first.emit("close", 1);
+  assert.deepEqual(manager.getStartupPreview(), ["last line"]);
+  child = createFakeChild(202);
+  manager.start();
+  first.stderr.emit("data", Buffer.from("old\n"));
+  assert.deepEqual(manager.getStartupPreview(), []);
+});
+
+test("startup output is captured from an actual child process", async () => {
+  const manager = createBackendManager({
+    command: process.execPath,
+    args: ["-e", "console.log('Pallas startup test'); console.error('test error')"],
+  });
+  const closed = new Promise(resolve => {
+    // Poll only the public snapshot, not the child implementation.
+    const timer = setInterval(() => {
+      if (manager.getStartupPreview().includes("test error") && !manager.isRunning()) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, 10);
+    timer.unref();
+  });
+  manager.start();
+  const timeout = setTimeout(() => {}, 3000);
+  try {
+    await Promise.race([closed, new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("child output timed out")), 2500);
+      timer.unref();
+    })]);
+    assert.ok(manager.getStartupPreview().includes("Pallas startup test"));
+    assert.ok(manager.getStartupPreview().includes("test error"));
+  } finally { clearTimeout(timeout); }
+});

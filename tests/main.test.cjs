@@ -385,3 +385,72 @@ test("reset to first run releases even the same-origin backend and its pending k
   assert.equal((await invoke("get-status")).initialLoginKey, null);
   assert.equal(win.loadFile.mock.callCount(), 1);
 });
+
+test("startup keeps the shell visible until the actual WebUI document has loaded", async t => {
+  const { run, views, context, invoke } = shellFixture(t);
+  run("ensureConsoleView()");
+  const [view] = views;
+  const pending = Promise.withResolvers();
+  view.webContents.loadURL = () => pending.promise;
+  const loading = run("originalEnsure()");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(run("buildStatus().startup.phase"), "loading");
+  assert.equal(run("buildStatus().consoleReady"), false);
+  assert.equal(view.visible, false);
+  assert.equal((await invoke("get-status", undefined, view.webContents)).startup, null);
+  pending.resolve();
+  await loading;
+  assert.equal(run("buildStatus().startup.phase"), "ready");
+  assert.equal(view.visible, true);
+});
+
+test("failed document load keeps the startup diagnostics and retry succeeds", async t => {
+  const { run, views, invoke } = shellFixture(t);
+  run("ensureConsoleView()");
+  const [view] = views;
+  view.webContents.loadURL = async () => { throw new Error("network failure"); };
+  await run("originalEnsure()");
+  assert.equal(run("buildStatus().startup.phase"), "failed");
+  assert.equal(run("buildStatus().startup.failedAt"), "loading");
+  assert.equal(run("buildStatus().consoleReady"), false);
+  assert.equal(view.visible, false);
+  view.webContents.loadURL = async () => {};
+  await invoke("retry");
+  await run("originalEnsure()");
+  assert.equal(run("buildStatus().startup.phase"), "ready");
+  assert.equal(view.visible, true);
+});
+
+test("manual startup does not rediscover or restart an already spawned process", async t => {
+  const { run, context, views } = shellFixture(t);
+  let checks = 0;
+  context.fetch = async () => ({ status: ++checks > 1 ? 204 : 503 });
+  context.manager = {
+    isRunning: () => true,
+    getStatus: () => ({ managed: true, running: true, pid: 123, lastError: null }),
+    getStartupPreview: () => ["real startup output"],
+    endStartupPreview: t.mock.fn(),
+  };
+  run('backend = manager; beginStartup("managed", "waiting"); detectionAttempted = false; delay = async () => {}; resolveDetectedBackend = async () => { throw new Error("must not rediscover"); }');
+  await run("originalEnsure()");
+  assert.equal(run("buildStatus().startup.mode"), "managed");
+  assert.equal(run("buildStatus().startup.phase"), "ready");
+  assert.equal(context.manager.endStartupPreview.mock.callCount(), 1);
+  assert.equal(views[0].visible, true);
+});
+
+test("reconnecting to an existing process is not reported as a fresh Bot start", async t => {
+  const { run, context } = shellFixture(t);
+  let checks = 0;
+  context.fetch = async () => ({ status: ++checks > 1 ? 204 : 503 });
+  context.manager = {
+    isRunning: () => true,
+    getStatus: () => ({ managed: true, running: true, pid: 123, lastError: null }),
+    getStartupPreview: () => ["prior launch"],
+    endStartupPreview: () => {},
+  };
+  run('backend = manager; delay = async () => {}; detectionAttempted = false; resolveDetectedBackend = async () => { throw new Error("must not rediscover"); }');
+  await run("originalEnsure()");
+  assert.equal(run("buildStatus().startup.mode"), "connection");
+  assert.equal(run("buildStatus().startup.lines.length"), 0);
+});

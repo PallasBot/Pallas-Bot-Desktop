@@ -49,6 +49,17 @@ export interface DesktopSettings {
 
 type Versions = Record<ComponentName, string>;
 
+export type StartupPhase = "checking" | "detecting" | "restarting" | "starting" | "waiting" | "frontend" | "loading";
+export interface StartupStatus {
+  mode: "managed" | "connection";
+  phase: StartupPhase | "ready" | "failed";
+  startedAt: number;
+  endedAt: number | null;
+  failedAt: StartupPhase | null;
+  lines: string[];
+  failureDetail?: string;
+}
+
 export interface DesktopStatus extends DesktopSettings {
   appVersion: string;
   platform: string;
@@ -57,6 +68,7 @@ export interface DesktopStatus extends DesktopSettings {
   consoleUrl: string;
   consoleReady: boolean;
   healthMessage: string;
+  startup?: StartupStatus | null;
   backend: {
     managed: boolean;
     running: boolean;

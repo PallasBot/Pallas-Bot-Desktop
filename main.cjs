@@ -28,6 +28,7 @@ const {
 const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, pathKey, pendingSyncDirs, resolveLayout, runInstall, updateLocalBot, updateLocalWebui } = require("./installer/bootstrap.cjs");
 const { DEFAULT_CONSOLE_URL, buildHealthUrl, normalizeConsoleUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
 const { createBackendManager } = require("./lib/backend.cjs");
+const { safeStartupLine } = require("./lib/startup-preview.cjs");
 const { checkForDesktopUpdate } = require("./lib/updater.cjs");
 const { resolveLogSources, readLogChunk } = require("./lib/logs.cjs");
 const {
@@ -74,6 +75,44 @@ let releaseInfoFetching = false;
 let componentUpdate = null;
 let announcedInitialKeyPath = "";
 let closePromptOpen = false;
+let startup = null;
+let startupOutputTimer = null;
+
+function beginStartup(mode = "connection", phase = "checking") {
+  startup = { mode, phase, startedAt: Date.now(), endedAt: null, failedAt: null };
+  frontendWaitStartedAt = 0;
+  sendStatus();
+}
+
+function advanceStartup(phase, mode = startup?.mode || "connection") {
+  if (!startup || startup.endedAt !== null) {
+    beginStartup(mode, phase);
+    return;
+  }
+  if (startup.phase === phase && startup.mode === mode) return;
+  startup = { ...startup, phase, mode };
+  sendStatus();
+}
+
+function finishStartup(phase) {
+  if (!startup || startup.endedAt !== null) return;
+  startup = { ...startup, failedAt: phase === "failed" ? startup.phase : null, phase, endedAt: Date.now() };
+  if (phase === "ready" || backend?.isRunning()) backend?.endStartupPreview?.();
+  sendStatus();
+}
+
+function startupSnapshot() {
+  if (!startup) return null;
+  const showOutput = startup.mode === "managed" && startup.phase !== "ready" && !["checking", "restarting", "starting"].includes(startup.failedAt || startup.phase);
+  return {
+    ...startup,
+    lines: showOutput ? backend?.getStartupPreview?.() || [] : [],
+    failureDetail: startup.phase === "failed"
+      ? safeStartupLine(startup.failedAt === "loading" ? "控制台页面加载失败" : startup.mode === "managed" ? backend?.getStatus?.().lastError || "" : "")
+      : "",
+  };
+}
+
 
 async function resolveRedirectTag(repo) {
   const url = `https://github.com/${repo}/releases/latest`;
@@ -272,6 +311,7 @@ function buildStatus(extra = {}) {
     closePromptOpen,
     releaseInfoFetching,
     healthMessage,
+    startup: startupSnapshot(),
     backend: backendStatus,
     backendDir: config?.backendCwd || null,
     detectionSource: detection?.source ?? null,
@@ -296,6 +336,7 @@ function buildStatus(extra = {}) {
 }
 
 function setupBackendManager() {
+  if (startup?.mode === "managed" && startup.phase !== "starting") startup = null;
   const env = { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
   // The daemon starts its own workers by invoking uv by name.
   if (path.isAbsolute(config.backendCommand) && /^uv(?:\.exe)?$/i.test(path.basename(config.backendCommand))) {
@@ -326,7 +367,18 @@ function setupBackendManager() {
     logFile: path.join(logDir, "backend.log"),
     gracefulStop,
     canStart: () => !quitting && !shutdownInProgress,
+    onStartupOutput: () => {
+      if (startup?.mode !== "managed" || startup.endedAt !== null || startupOutputTimer !== null) return;
+      startupOutputTimer = setTimeout(() => {
+        startupOutputTimer = null;
+        if (!quitting && startup?.mode === "managed" && startup.endedAt === null) sendStatus();
+      }, 500);
+    },
     onStatus: status => {
+      if (startup?.mode === "managed" && startup.endedAt === null &&
+          ["waiting", "frontend", "loading"].includes(startup.phase) && !status.running && (status.lastExit || status.lastError)) {
+        finishStartup("failed");
+      }
       if (consoleReady && !status.running && status.lastError && isLocalConsoleUrl()) {
         loadedConsoleUrl = "";
         consoleUnavailable();
@@ -509,19 +561,23 @@ async function ensureConsole({ force = false, allowAutoStart = true } = {}) {
     sendStatus();
     return;
   }
+  if (!startup || startup.endedAt !== null) beginStartup();
   await showLoadingPage();
   sendStatus();
+  if (generation !== loadGeneration || quitting) return;
 
-  let startedBackend = false;
+  let startedBackend = startup?.mode === "managed";
   while (!quitting && generation === loadGeneration) {
     const healthy = await checkHealth();
     if (generation !== loadGeneration || quitting) return;
+    if (startup?.phase === "failed") return;
     if (healthy) {
-      await displayConsole();
+      await displayConsole(generation);
       return;
     }
 
-    if (!detectionAttempted) {
+    if (!detectionAttempted && !startedBackend && !backend?.isRunning()) {
+      advanceStartup("detecting");
       await resolveDetectedBackend();
       if (generation !== loadGeneration) return;
     }
@@ -545,9 +601,22 @@ async function ensureConsole({ force = false, allowAutoStart = true } = {}) {
     ) {
       startedBackend = true;
       log("backend not reachable, starting managed backend");
-      backend.start();
+      advanceStartup("starting", "managed");
+      const status = backend.start();
+      if (status.lastError || !status.running) {
+        finishStartup("failed");
+        return;
+      }
+      advanceStartup("waiting", "managed");
     }
 
+    if (backend?.isRunning()) {
+      advanceStartup(healthMessage.includes("前端") ? "frontend" : "waiting", startedBackend ? "managed" : "connection");
+    } else if (healthMessage.includes("前端")) {
+      advanceStartup("frontend");
+    } else if (!startedBackend) {
+      startup = null;
+    }
     sendStatus();
     await delay(1000);
   }
@@ -710,26 +779,34 @@ function disposeConsoleView() {
   view.webContents.close();
 }
 
-async function displayConsole() {
+async function displayConsole(generation = loadGeneration) {
   const view = ensureConsoleView();
   if (!view) return;
-  consoleReady = true;
-  setup = null;
-  trayMenuDirty = true;
-  promptInitialLoginKeyIfNeeded();
   const contents = view.webContents;
   const target = config.consoleUrl;
   const load = loadedConsoleUrl !== target;
-  if (load) log(`backend ready, loading ${target}`);
-  const pending = load ? contents.loadURL(target) : null;
-  setActiveView("console");
-  if (!pending) return;
-  try {
-    await pending;
-    if (contents === consoleView?.webContents && consoleReady) loadedConsoleUrl = target;
-  } catch (error) {
-    if (error.code !== "ERR_ABORTED") consoleLoadFailed(contents, error.message);
+  advanceStartup("loading");
+  if (load) {
+    log(`backend ready, loading ${target}`);
+    try {
+      await contents.loadURL(target);
+    } catch (error) {
+      if (generation !== loadGeneration || quitting || contents !== consoleView?.webContents) return;
+      healthMessage = "控制台页面加载失败";
+      loadedConsoleUrl = "";
+      finishStartup("failed");
+      consoleUnavailable();
+      return;
+    }
   }
+  if (generation !== loadGeneration || quitting || contents !== consoleView?.webContents || startup?.phase === "failed") return;
+  loadedConsoleUrl = target;
+  consoleReady = true;
+  setup = null;
+  trayMenuDirty = true;
+  finishStartup("ready");
+  promptInitialLoginKeyIfNeeded();
+  setActiveView("console");
 }
 
 function reloadConsole() {
@@ -1079,14 +1156,19 @@ async function startBackend() {
     return { ok: false, error: "未找到本地 Pallas-Bot 安装目录，请先选择安装目录" };
   }
   if (backend.isRunning()) {
+    if (startup?.phase === "failed") startup = null;
     void ensureConsole({ force: true });
     return { ok: true };
   }
   log("starting managed backend on user request");
   consoleUnavailable();
+  beginStartup("managed", "starting");
   const status = backend.start();
-  sendStatus();
-  if (status.lastError || !status.running) return { ok: false, error: status.lastError || "后端未启动。" };
+  if (status.lastError || !status.running) {
+    finishStartup("failed");
+    return { ok: false, error: status.lastError || "后端未启动。" };
+  }
+  advanceStartup("waiting", "managed");
   void ensureConsole({ force: true });
   return { ok: true };
 }
@@ -1094,6 +1176,8 @@ async function startBackend() {
 async function stopBackendAction() {
   if (setupTask || componentUpdate?.running) return { ok: false, error: "请等待当前任务完成。" };
   ++loadGeneration;
+  startup = null;
+  backend?.endStartupPreview?.();
   await stopConfiguredLocalBackend();
   loadedConsoleUrl = "";
   consoleUnavailable();
@@ -1113,8 +1197,13 @@ async function restartBackend() {
   loadedConsoleUrl = "";
   consoleUnavailable();
   if (quitting || shutdownInProgress) return { ok: false, error: "桌面应用正在退出。" };
+  beginStartup("managed", "restarting");
   const status = await backend.restart();
-  if (status.lastError || !status.running) return { ok: false, error: status.lastError || "后端未启动。" };
+  if (status.lastError || !status.running) {
+    finishStartup("failed");
+    return { ok: false, error: status.lastError || "后端未启动。" };
+  }
+  advanceStartup("waiting", "managed");
   void ensureConsole({ force: true });
   return { ok: true };
 }
@@ -1157,6 +1246,7 @@ async function chooseBackendDir() {
   }
   disposeConsoleView();
   config.backendCwd = dir;
+  startup = null;
   consoleUnavailable();
   setSetup(null);
   if (autoDetectedCommand) {
@@ -1407,7 +1497,10 @@ async function performSetup(info, choice, options, signal) {
     setSetup(null);
     if (backend && !backend.isRunning()) {
       log("first-run setup complete, starting managed backend");
-      backend.start();
+      beginStartup("managed", "starting");
+      const status = backend.start();
+      if (status.lastError || !status.running) finishStartup("failed");
+      else advanceStartup("waiting", "managed");
     }
     return { ok: true };
   } catch (error) {
@@ -1428,7 +1521,7 @@ async function performSetup(info, choice, options, signal) {
     setupTask = null;
     trayMenuDirty = true;
     sendStatus();
-    if (resume) void ensureConsole({ force: true });
+    if (resume && startup?.phase !== "failed") void ensureConsole({ force: true });
   }
 }
 
@@ -1471,7 +1564,7 @@ function registerIpcHandlers() {
   registerShellHandlers();
   ipcMain.handle("desktop:get-status", event => {
     const trusted = trustedSetupSender(event, mainWindow?.webContents, LOADING_URL);
-    return buildStatus(trusted ? {} : { initialLoginKey: null });
+    return buildStatus(trusted ? {} : { initialLoginKey: null, startup: null });
   });
   ipcMain.handle("desktop:get-log-sources", event => {
     if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) return [];
@@ -1514,6 +1607,7 @@ function registerIpcHandlers() {
     }
   });
   ipcMain.handle("desktop:retry", () => {
+    if (startup?.endedAt !== null || startup?.mode !== "managed") startup = null;
     detectionAttempted = false;
     void ensureConsole({ force: true });
     return { ok: true };
@@ -1544,6 +1638,8 @@ function registerIpcHandlers() {
     const logger = createLogger(path.join(logDir, "install.log"));
     try {
       if (target === "bot") {
+        startup = null;
+        backend?.endStartupPreview?.();
         await stopConfiguredLocalBackend();
         loadedConsoleUrl = "";
         consoleUnavailable();
@@ -1600,6 +1696,7 @@ function registerIpcHandlers() {
       return { ok: false, error: error.message };
     }
     setConsoleUrl(normalized);
+    startup = null;
     setup = null;
     consoleUnavailable();
     log(`updated consoleUrl to ${normalized}`);
