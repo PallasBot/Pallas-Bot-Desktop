@@ -31,12 +31,14 @@ function connectionInfo(status: DesktopStatus, busy: string) {
       detail: "请查看后端日志，修复后再重新启动。",
       tone: "error",
     };
-  if (backend.running)
+  if (backend.running) {
+    const transient = healthMessage === "无法连接后端" || healthMessage === "等待后端超时";
     return {
       Icon: LoaderCircle,
       title: "正在等待后端就绪",
-      detail: healthMessage || "启动成功后，将自动打开控制台。",
+      detail: (!transient && healthMessage) || "启动成功后，将自动打开控制台。",
     };
+  }
   if (backend.managed)
     return {
       Icon: Link2Off,
