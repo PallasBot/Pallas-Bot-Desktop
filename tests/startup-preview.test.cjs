@@ -24,6 +24,15 @@ test("preview strips terminal control codes, hides sensitive lines and unsafe UR
   assert.equal(safeStartupLine("Uvicorn running on http://127.0.0.1:8088"), "Uvicorn running on http://127.0.0.1:8088");
 });
 
+test("preview can expose the current partial line without changing its default snapshot", () => {
+  const preview = createStartupPreview();
+  preview.add("out", "Bot 正在初始化");
+  assert.deepEqual(preview.snapshot(), []);
+  assert.deepEqual(preview.snapshot({ includePending: true }), ["Bot 正在初始化"]);
+  preview.add("err", "password=not-for-display");
+  assert.deepEqual(preview.snapshot({ includePending: true }), ["Bot 正在初始化", "[敏感日志已隐藏]"]);
+});
+
 test("preview is bounded, discards oversized lines and flushes terminal partial output", () => {
   const preview = createStartupPreview();
   preview.add("out", "x".repeat(2500));

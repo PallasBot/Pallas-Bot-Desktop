@@ -40,7 +40,7 @@ function createBackendService(context) {
 
   function startupSnapshot() {
     if (!state.startup) return null;
-    const showOutput = state.startup.mode === "managed" && state.startup.phase !== "ready" && !["checking", "restarting", "starting"].includes(state.startup.failedAt || state.startup.phase);
+    const showOutput = state.startup.mode === "managed" && state.startup.phase !== "ready" && !["checking", "restarting"].includes(state.startup.phase);
     return {
       ...state.startup,
       lines: showOutput ? state.backend?.getStartupPreview?.() || [] : [],
@@ -134,6 +134,8 @@ function createBackendService(context) {
       canStart: () => !state.quitting && !state.shutdownInProgress,
       onStartupOutput: () => {
         if (state.quitting || state.startup?.mode !== "managed" || state.startup.endedAt !== null || state.startupOutputTimer !== null) return;
+        // Publish the first line immediately; subsequent chunks remain throttled.
+        api.sendStatus();
         state.startupOutputTimer = timers.setTimeout(() => {
           state.startupOutputTimer = null;
           if (!state.quitting && state.startup?.mode === "managed" && state.startup.endedAt === null) api.sendStatus();

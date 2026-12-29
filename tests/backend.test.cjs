@@ -291,6 +291,14 @@ test("startup preview is isolated to each process, and stops recording after rea
   assert.deepEqual(manager.getStartupPreview(), ["new error"]);
 });
 
+test("startup preview exposes a partial line before the child exits", () => {
+  const child = createFakeChild(203);
+  const manager = createBackendManager({ command: "uv", spawnImpl: () => child });
+  manager.start();
+  child.stdout.emit("data", Buffer.from("Bot 正在初始化"));
+  assert.deepEqual(manager.getStartupPreview(), ["Bot 正在初始化"]);
+});
+
 test("startup preview includes trailing stderr before close without leaking stale process output", () => {
   let child = createFakeChild(201);
   const first = child;

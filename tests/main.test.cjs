@@ -412,6 +412,17 @@ test("reset to first run releases even the same-origin backend and its pending k
   assert.equal(win.loadFile.mock.callCount(), 1);
 });
 
+test("managed startup exposes Bot output while the process is still starting", t => {
+  const { api, state } = shellFixture(t);
+  state.backend = {
+    getStartupPreview: () => ["Bot 正在初始化"],
+    isRunning: () => true,
+    getStatus: () => ({ lastError: null }),
+  };
+  api.beginStartup("managed", "starting");
+  assert.deepEqual(api.buildStatus().startup.lines, ["Bot 正在初始化"]);
+});
+
 test("startup keeps the shell visible until the actual WebUI document has loaded", async t => {
   const { views, invoke, api, originalEnsure } = shellFixture(t);
   api.ensureConsoleView();

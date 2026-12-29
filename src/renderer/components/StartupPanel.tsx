@@ -10,8 +10,8 @@ const phaseInfo: Record<StartupPhase, { title: string; detail: string }> = {
   detecting: { title: "正在检测本地环境", detail: "查找可用的 Pallas-Bot 安装。" },
   restarting: { title: "正在重启牛牛", detail: "等待原后端安全退出。" },
   starting: { title: "正在启动牛牛", detail: "启动本地 Bot 进程。" },
-  waiting: { title: "正在等待服务就绪", detail: "Bot 正在初始化，等待服务健康检查通过。" },
-  frontend: { title: "正在准备控制台", detail: "后端已响应，等待 WebUI 资源就绪。" },
+  waiting: { title: "正在初始化 Bot", detail: "Bot 正在初始化，等待服务健康检查通过。" },
+  frontend: { title: "正在准备 WebUI 前端", detail: "Bot 已启动，等待 WebUI 前端资源就绪。" },
   loading: { title: "正在加载控制台", detail: "服务已就绪，正在打开 WebUI。" },
 };
 
@@ -83,11 +83,14 @@ export function StartupPanel({ startup }: { startup: StartupStatus }) {
   const phase = (startup.failedAt || startup.phase) as StartupPhase;
   const failed = startup.phase === "failed";
   const info = phaseInfo[phase];
+  const waitedTooLong = now - startup.startedAt >= 60000;
   const detail = phase === "waiting" && /^后端返回 HTTP \d+$/.test(status.healthMessage)
-    ? `${status.healthMessage}，继续等待健康检查。`
-    : phase === "waiting" && now - startup.startedAt >= 60000
-      ? "服务仍未就绪，可展开日志检查，或手动重试。"
-      : info.detail;
+    ? `${status.healthMessage}，Bot 仍在初始化，继续等待健康检查。`
+    : phase === "waiting" && waitedTooLong
+      ? "Bot 仍在初始化，已等待超过 1 分钟；可展开启动日志检查，或手动重试。"
+      : phase === "frontend" && waitedTooLong
+        ? "Bot 已启动，WebUI 前端准备已超过 1 分钟；无需重复启动 Bot，可展开日志检查。"
+        : info.detail;
   return (
     <div className={`startup-panel stack${failed ? " startup-failed" : ""}`}>
       <div className="startup-heading">
