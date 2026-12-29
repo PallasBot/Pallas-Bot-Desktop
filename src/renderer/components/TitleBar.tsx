@@ -134,7 +134,9 @@ export function TitleBar() {
       <div className="brand">
         <img src={logo} alt="" draggable={false} />
         <strong>Pallas-Bot</strong>
-        <span className="version">v{status.appVersion}</span>
+        <span className="version" title={`Pallas-Bot 桌面端版本 v${status.appVersion}`}>
+          Desktop v{status.appVersion}
+        </span>
         <ConnectionStatus />
       </div>
       <Navigation />
