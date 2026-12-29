@@ -1082,7 +1082,7 @@ async function runInstall(options = {}) {
     } else {
       const detected = detectBrowser({ platform, env, homeDir, playwrightDir });
       if (detected?.available) {
-        if (detected.source === "playwright" || detected.source === "playwright-cache") {
+        if (detected.source === "playwright") {
           renderBrowser = {
             mode: "storage",
             source: detected.source,
@@ -1090,7 +1090,7 @@ async function runInstall(options = {}) {
             storagePath: detected.storagePath,
             executablePath: detected.executablePath,
           };
-          log(`复用已有的出图浏览器缓存（${detected.label}）：${detected.storagePath}`);
+          log(`复用桌面端内置出图浏览器（${detected.label}）：${detected.storagePath}`);
         } else {
           renderBrowser = {
             mode: "executable",

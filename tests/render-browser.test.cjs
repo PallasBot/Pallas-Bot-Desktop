@@ -22,9 +22,12 @@ function makeTemp(t, prefix) {
   return dir;
 }
 
-test("detectRenderBrowser prefers managed playwright, then local cache, then Edge and Chrome", (t) => {
+test("detectRenderBrowser prefers managed playwright, then Edge/Chrome, then legacy playwright cache", (t) => {
   const root = makeTemp(t, "render-detect-");
   const managed = path.join(root, "playwright");
+  const legacyCacheExe = path.join(root, "local", "ms-playwright", "chromium-1140", "chrome-win", "chrome.exe");
+  fs.mkdirSync(path.dirname(legacyCacheExe), { recursive: true });
+  fs.writeFileSync(legacyCacheExe, "");
   const edgePath = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
   const chromePath = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
   const winEnv = {
@@ -33,17 +36,29 @@ test("detectRenderBrowser prefers managed playwright, then local cache, then Edg
     ProgramFiles: "C:\\Program Files",
   };
 
-  // Edge detected before Chrome
+  // System Edge wins over stale legacy ms-playwright cache to avoid Playwright revision mismatch
   const edgeHit = detectRenderBrowser({
     platform: "win32",
     env: winEnv,
     homeDir: root,
     playwrightDir: managed,
-    exists: (p) => p === edgePath || p === chromePath,
+    exists: (p) => p === edgePath || p === chromePath || p === legacyCacheExe,
   });
   assert.equal(edgeHit.available, true);
   assert.equal(edgeHit.source, "edge");
   assert.equal(edgeHit.executablePath, edgePath);
+
+  // Legacy cache is used via executablePath only when no system browser exists
+  const legacyHit = detectRenderBrowser({
+    platform: "win32",
+    env: winEnv,
+    homeDir: root,
+    playwrightDir: managed,
+    exists: (p) => p === legacyCacheExe,
+  });
+  assert.equal(legacyHit.available, true);
+  assert.equal(legacyHit.source, "playwright-cache");
+  assert.equal(legacyHit.executablePath, legacyCacheExe);
 
   // Chrome fallback when Edge missing
   const chromeHit = detectRenderBrowser({
