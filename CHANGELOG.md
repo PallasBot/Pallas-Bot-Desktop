@@ -1,5 +1,21 @@
 # Pallas-Bot Desktop
 
+## [0.1.0](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0)
+
+### 更新公告
+
+- **首个 Windows x64 正式版**：
+  - 提供独立安装版（NSIS）与便携版（Portable），安装版首次启动引导完成 Python、uv 与 Pallas-Bot 后端准备并自动打开控制台，便携版可直接连接运行中的控制台或复用已有后端目录
+  - 默认使用本机 SQLite 零配置启动，也可连接已有 PostgreSQL 或 MongoDB，并支持在首次设置时填写管理员 QQ、配置国内镜像 / HTTP / SOCKS5 代理 / GitHub 加速前缀与 GitHub 令牌、自定义后端目录与控制台端口
+  - 安装器自动拦截已有 Pallas-Bot 后端、Git 仓库或非空目录，卸载桌面应用时保留独立存放的后端、配置与数据
+- **融合壳层与多视图工作台**：
+  - 采用无边框融合顶栏与独立控制台保活视图，切换至启动与连接、运行日志或桌面设置后再返回控制台不重载页面、不丢失状态
+  - 界面设计对齐 `Pallas-Bot-WebUI`，支持「跟随系统 / 浅色 / 深色」主题切换并持久化
+- **内置运行日志与桌面设置**：
+  - 内置只读运行日志面板，实时查看后端输出、桌面日志、安装日志与最新 Bot 日志，支持搜索、错误/警告筛选、暂停、清屏与一键复制
+  - 内置桌面设置页，集中管理开机自启、启动自动拉起后端、关闭最小化到托盘、初始登录密钥查看、本地 Bot 与 WebUI 一键更新及返回首次设置
+  - 退出时展示优雅关闭过场并彻底清理托管后端及同目录残留守护进程
+
 ## [0.1.0-beta.9](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.9)
 
 ### Added

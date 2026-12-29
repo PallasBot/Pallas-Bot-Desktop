@@ -6,7 +6,7 @@
 
   <p><b>在自己的电脑上养一只牛牛。</b><br>帮你装好 Pallas-Bot，启动后直接打开控制台。</p>
 
-[![最新版本](https://img.shields.io/github/v/release/PallasBot/Pallas-Bot-Desktop?include_prereleases)](https://github.com/PallasBot/Pallas-Bot-Desktop/releases)
+[![最新版本](https://img.shields.io/github/v/release/PallasBot/Pallas-Bot-Desktop)](https://github.com/PallasBot/Pallas-Bot-Desktop/releases)
 [![Windows](https://img.shields.io/badge/Windows-x64-0078D4)](https://github.com/PallasBot/Pallas-Bot-Desktop/releases)
 [![license](https://img.shields.io/badge/license-MIT-FE7D37)](LICENSE)
 
@@ -16,19 +16,19 @@
 
 ## 🐮 我该下载哪个？
 
-打开[下载页](https://github.com/PallasBot/Pallas-Bot-Desktop/releases)，展开对应版本的 **Assets**。目前提供 Windows x64 测试版。
+打开[下载页](https://github.com/PallasBot/Pallas-Bot-Desktop/releases)，展开对应版本的 **Assets**。目前提供 Windows x64 安装版与便携版。
 
 - **第一次养牛牛**：选 `Pallas-Bot-Setup-…-x64.exe`。首次运行会帮你准备 Python、uv 和牛牛本体。
 - **已经装好牛牛**：也可以选 `Pallas-Bot-Portable-…-x64.exe`。便携版可以连接正在运行的控制台或选择已有后端目录，不会自动下载后端。
 
-> 测试版尚未进行 Windows 代码签名，系统可能提示发布者未知。请只从本仓库下载。可在下载目录打开 PowerShell，运行 `Get-FileHash .\Pallas-Bot-*.exe -Algorithm SHA256`，与同一版本的 `SHA256SUMS.txt` 核对。校验不一致请勿运行。
+> 当前尚未进行 Windows 代码签名，系统可能提示发布者未知。请只从本仓库下载。可在下载目录打开 PowerShell，运行 `Get-FileHash .\Pallas-Bot-*.exe -Algorithm SHA256`，与同一版本的 `SHA256SUMS.txt` 核对。校验不一致请勿运行。
 
 ## 🚀 第一次启动
 
 1. 双击安装版，选好桌面应用的安装位置，安装完成后打开 Pallas-Bot。
 2. 保留默认的 **SQLite**，可选填管理员 QQ，多个号码用逗号分隔。展开「网络与高级选项」可配置镜像、代理，也可更改后端安装目录或控制台端口。
 3. 点击「准备并启动」。首次准备需要联网访问 GitHub 和 Python 软件源，界面会显示进度，可随时点击「取消准备」，稍后重试。
-4. 等控制台自动打开。第一次登录用启动日志里的初始密钥，也可以从托盘「打开后端目录」，查看其中的 `data\pallas_console\default_login_password.txt`。修改密钥后这个文件会移除。
+4. 等控制台自动打开。首次进入时会弹窗提示初始登录密钥并支持一键复制，也可在托盘「复制初始登录密钥」或后端目录 `data\pallas_console\default_login_password.txt` 中查看。修改密钥后该文件会自动移除。
 5. 配置 OneBot V11 协议端后，给牛牛发一句 `牛牛帮助`。详见[连接 QQ](https://PallasBot.github.io/Pallas-Bot-Docs/guide/connect-qq)。
 
 <details>
@@ -42,7 +42,7 @@
 
 Bot v4.8.0 的密钥写入代码调用了 Windows 不支持的 `os.fchmod`。桌面版仅在新解压的文件内容与该版本一致时，先将后端目录的访问权限限制为当前 Windows 用户，再让密钥文件继承该权限。已有安装不会被修改。
 
-右键托盘图标可切换「开机自启」和「关闭窗口时最小化到托盘」，也可打开后端目录。启动时发现新版，托盘菜单会显示下载入口，点击可在浏览器打开发布页。
+顶部融合标题栏支持随时在「控制台 / 启动与连接 / 运行日志 / 桌面设置」间切换且不刷新控制台。可在「桌面设置」中管理开机自启、自动启动后端、最小化到托盘、明暗主题以及本地 Bot / WebUI 一键更新；发现桌面端新版本时也会在应用内与托盘提供更新入口。
 
 ## 🛠️ 遇到问题了？
 
