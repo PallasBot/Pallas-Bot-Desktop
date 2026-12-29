@@ -9,21 +9,22 @@ const { createRequire } = require("node:module");
 const test = require("node:test");
 const { resolveConfig } = require("../lib/config.cjs");
 
-function desktop(t, env = {}) {
+function desktop(t, env = {}, extensions = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-main-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const filename = require.resolve("../main.cjs");
   const load = createRequire(filename);
   const events = {};
   const app = {
+    getVersion: () => "0.1.0",
     requestSingleInstanceLock: () => true, whenReady: () => new Promise(() => {}),
     on: (name, fn) => { events[name] = fn; }, quit: t.mock.fn(), setLoginItemSettings: t.mock.fn(),
   };
-  const electron = { app, net: {}, Menu: { buildFromTemplate: items => items },
+  const electron = { ...extensions, app, net: {}, Menu: { buildFromTemplate: items => items },
     dialog: { showOpenDialog: async () => ({ filePaths: [root] }) } };
   const config = resolveConfig({ argv: [], env: {}, userDataDir: root });
   const context = vm.createContext({
-    __dirname: path.dirname(filename), process: { platform: "win32", env }, URL, AbortController, Headers, Response,
+    __dirname: path.dirname(filename), process: { platform: "win32", env, versions: {} }, URL, AbortController, Headers, Response,
     setTimeout, clearTimeout, root, settings: config,
     require(id) {
       if (id === "electron") return electron;
@@ -33,7 +34,7 @@ function desktop(t, env = {}) {
   });
   const run = code => vm.runInContext(code, context);
   run(fs.readFileSync(filename, "utf8"));
-  run("config = settings; ensureConsole = async () => {}");
+  run("config = settings; const originalEnsure = ensureConsole; ensureConsole = async () => {}");
   return { app, events, config, root, run, context };
 }
 
@@ -169,4 +170,218 @@ test("resetToSetup clears backend binding while preserving tray preferences and 
   const saved = JSON.parse(fs.readFileSync(config.settingsPath, "utf8"));
   assert.equal(saved.backendCwd, undefined);
   assert.equal(saved.closeToTray, false);
+});
+
+function shellFixture(t, platform = "win32") {
+  const { EventEmitter } = require("node:events");
+  const handlers = new Map();
+  const views = [];
+  const contents = () => {
+    const frame = { url: "" };
+    return Object.assign(new EventEmitter(), {
+      mainFrame: frame,
+      getURL: () => frame.url,
+      isDestroyed: () => false,
+      setWindowOpenHandler: t.mock.fn(),
+      send: t.mock.fn(),
+      close: t.mock.fn(),
+      reload: t.mock.fn(),
+      loadURL: t.mock.fn(async url => { frame.url = url; }),
+    });
+  };
+  class Window extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.webContents = contents();
+      this.contentView = {
+        addChildView: view => views.push(view),
+        removeChildView: view => views.splice(views.indexOf(view), 1),
+      };
+      this.loadFile = t.mock.fn(async file => {
+        this.webContents.mainFrame.url = require("node:url").pathToFileURL(file).href;
+      });
+      this.hide = t.mock.fn();
+      this.minimize = t.mock.fn();
+    }
+    isDestroyed() { return false; }
+    isMinimized() { return false; }
+    isMaximized() { return Boolean(this.maximized); }
+    maximize() { this.maximized = true; }
+    unmaximize() { this.maximized = false; }
+    show() {}
+    focus() {}
+    getContentBounds() { return { width: 1120, height: 800 }; }
+  }
+  class View {
+    webContents = contents();
+    setBounds(bounds) { this.bounds = bounds; }
+    setVisible(value) { this.visible = value; }
+  }
+  const openExternal = t.mock.fn();
+  const fixture = desktop(t, {}, {
+    shell: { openExternal },
+    BrowserWindow: Window,
+    WebContentsView: View,
+    nativeImage: { createFromPath: () => ({ isEmpty: () => true }) },
+    ipcMain: { handle: (name, callback) => handlers.set(name, callback) },
+  });
+  const { run, context } = fixture;
+  context.process.platform = platform;
+  context.fetch = async () => ({ status: 204 });
+  run('config.theme = "light"; registerIpcHandlers(); createWindow(); tray = { setContextMenu() {} }');
+  const win = run("mainWindow");
+  const invoke = (name, arg, sender = win.webContents) =>
+    handlers.get("desktop:" + name)({ sender, senderFrame: sender.mainFrame }, arg);
+  return { ...fixture, win, views, invoke, openExternal };
+}
+
+test("desktop shell stays loaded while the console is resized, hidden, and restored", async t => {
+  const { win, views, run, invoke } = shellFixture(t);
+  assert.equal(win.options.frame, false);
+  assert.equal(win.options.backgroundColor, "#fcfcfc");
+  await run("originalEnsure()");
+  const [view] = views;
+  assert.equal(view.visible, true);
+  assert.deepEqual({ ...view.bounds }, { x: 0, y: 40, width: 1120, height: 760 });
+  win.getContentBounds = () => ({ width: 970, height: 640 });
+  win.emit("resize");
+  assert.equal(view.bounds.height, 600);
+  await invoke("set-active-view", "settings");
+  assert.equal(view.visible, false);
+  await invoke("set-active-view", "console");
+  await invoke("set-overlay-visible", true);
+  assert.equal(view.visible, false);
+  await invoke("set-overlay-visible", false);
+  assert.equal(view.visible, true);
+  await invoke("reload-console");
+  assert.equal(view.webContents.reload.mock.callCount(), 1);
+  assert.equal(win.loadFile.mock.callCount(), 1);
+  assert.equal(view.webContents.loadURL.mock.callCount(), 1);
+  win.emit("closed");
+  assert.equal(view.webContents.close.mock.callCount(), 1);
+});
+
+test("log IPC is restricted to the trusted shell and logs view hides the console", async t => {
+  const { win, views, invoke, run, root } = shellFixture(t);
+  run("logDir = root; fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(root + '/desktop.log', 'hello\\n'); installLayout = { logFile: root + '/install.log' }");
+  await run("originalEnsure()");
+  const [view] = views;
+  const sources = await invoke("get-log-sources");
+  assert.ok(sources.some(source => source.id === "desktop" && source.exists));
+  const chunk = await invoke("read-log", { sourceId: "desktop", offset: null });
+  assert.deepEqual(chunk.lines, ["hello"]);
+  const untrusted = await invoke("read-log", { sourceId: "desktop", offset: null }, view.webContents);
+  assert.equal(untrusted.exists, false);
+  await invoke("set-active-view", "logs");
+  assert.equal(view.visible, false);
+  assert.equal(run("buildStatus().activeView"), "logs");
+  assert.ok(win.webContents.send.mock.calls.some(call => call.arguments[0] === "desktop:navigate-view" && call.arguments[1] === "logs"));
+});
+
+test("window actions and theme persistence require the shell main frame", async t => {
+  const { win, views, invoke, run, config } = shellFixture(t, "darwin");
+  assert.equal(win.options.titleBarStyle, "hiddenInset");
+  await run("originalEnsure()");
+  await invoke("window-minimize", undefined, views[0].webContents);
+  assert.equal(win.minimize.mock.callCount(), 0);
+  await invoke("window-minimize");
+  assert.equal(win.minimize.mock.callCount(), 1);
+  await invoke("window-toggle-maximize");
+  assert.equal(run("buildStatus().windowMaximized"), true);
+  await invoke("window-toggle-maximize");
+  assert.equal(win.isMaximized(), false);
+  await invoke("update-desktop-settings", { theme: "dark" });
+  assert.equal(JSON.parse(fs.readFileSync(config.settingsPath)).theme, "dark");
+  assert.equal((await invoke("update-desktop-settings", { theme: "bad" })).ok, false);
+  assert.equal(config.theme, "dark");
+});
+
+test("close prompt and initial key share the overlay without exposing the key to WebUI", async t => {
+  const { win, root, config, views, invoke, run } = shellFixture(t);
+  config.backendCwd = root;
+  const folder = path.join(root, "data", "pallas_console");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "default_login_password.txt"), "test-key");
+  await run("originalEnsure()");
+  assert.equal((await invoke("get-status")).initialLoginKey.key, "test-key");
+  assert.ok(!(await invoke("get-status", undefined, views[0].webContents)).initialLoginKey);
+  const event = { preventDefault: t.mock.fn() };
+  win.emit("close", event);
+  assert.equal(event.preventDefault.mock.callCount(), 1);
+  assert.ok(win.webContents.send.mock.calls.some(call => call.arguments[0] === "desktop:prompt-close"));
+  await invoke("confirm-close", { action: "cancel", remember: true });
+  assert.equal(config.closeActionConfirmed, false);
+  assert.equal(views[0].visible, false);
+  await invoke("dismiss-initial-key");
+  assert.equal(views[0].visible, true);
+  win.emit("close", event);
+  await invoke("confirm-close", { action: "tray", remember: true });
+  assert.equal(win.hide.mock.callCount(), 1);
+  assert.equal(JSON.parse(fs.readFileSync(config.settingsPath)).closeActionConfirmed, true);
+});
+
+test("tray navigation keeps the WebUI alive and a different server gets a fresh view", async t => {
+  const { win, views, run, invoke, config } = shellFixture(t);
+  await run("originalEnsure()");
+  const [view] = views;
+  run("let menu; tray.setContextMenu = items => { menu = items }; updateTrayMenu()");
+  run('menu.find(item => item.label === "桌面设置…").click()');
+  assert.equal(view.visible, false);
+  run('menu.find(item => item.label === "显示 Pallas-Bot").click()');
+  assert.equal(view.visible, true);
+  await run("originalEnsure({ force: true })");
+  assert.equal(view.webContents.loadURL.mock.callCount(), 1);
+  await invoke("set-console-url", "https://example.org/pallas/");
+  assert.equal(view.webContents.close.mock.callCount(), 1);
+  await run("originalEnsure()");
+  assert.notEqual(views[0], view);
+  assert.equal(views[0].webContents.getURL(), config.consoleUrl);
+  assert.equal(win.loadFile.mock.callCount(), 1);
+});
+
+test("page failures fall back to the shell and only console paths navigate internally", async t => {
+  const { run, views, win, openExternal, config, context } = shellFixture(t);
+  await run("originalEnsure()");
+  const [view] = views;
+  const event = { preventDefault: t.mock.fn() };
+  view.webContents.emit("will-navigate", event, config.consoleUrl + "settings");
+  assert.equal(event.preventDefault.mock.callCount(), 0);
+  view.webContents.emit("will-redirect", event, "https://example.org/");
+  assert.equal(openExternal.mock.calls[0].arguments[0], "https://example.org/");
+  win.webContents.emit("will-navigate", event, config.consoleUrl);
+  assert.equal(event.preventDefault.mock.callCount(), 2);
+  view.webContents.emit("did-fail-load", {}, -3, "aborted", config.consoleUrl, true);
+  assert.equal(view.visible, true);
+  context.setTimeout = t.mock.fn();
+  view.webContents.emit("did-fail-load", {}, -7, "timeout", config.consoleUrl, true);
+  assert.equal(view.visible, false);
+  assert.equal(run("buildStatus().activeView"), "home");
+  assert.equal(run("buildStatus().healthMessage"), "timeout");
+  assert.equal(context.setTimeout.mock.calls[0].arguments[1], 1000);
+});
+
+test("unremembered quit does not change preferences or accept repeated answers", async t => {
+  const { win, invoke, app, config } = shellFixture(t);
+  win.emit("close", { preventDefault() {} });
+  await invoke("confirm-close", { action: "quit", remember: false });
+  assert.equal(app.quit.mock.callCount(), 1);
+  assert.equal(config.closeActionConfirmed, false);
+  assert.equal((await invoke("confirm-close", { action: "tray", remember: true })).ok, false);
+  assert.equal(win.hide.mock.callCount(), 0);
+});
+
+test("reset to first run releases even the same-origin backend and its pending key", async t => {
+  const { win, invoke, config, root, views, run } = shellFixture(t);
+  config.backendCwd = root;
+  const folder = path.join(root, "data", "pallas_console");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "default_login_password.txt"), "test-key");
+  run("installLayout = { baseDir: root, backendDir: root }");
+  await run("originalEnsure()");
+  const [view] = views;
+  await invoke("reset-to-setup");
+  assert.equal(view.webContents.close.mock.callCount(), 1);
+  assert.equal((await invoke("get-status")).initialLoginKey, null);
+  assert.equal(win.loadFile.mock.callCount(), 1);
 });

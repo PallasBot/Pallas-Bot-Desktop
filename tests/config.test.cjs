@@ -116,3 +116,12 @@ test("persists both tray settings and restores them on startup", (t) => {
   updateSettingsFile(settingsPath, { autoLaunch: false });
   assert.equal(resolveConfig({ argv: [], env: {}, userDataDir }).autoLaunch, false);
 });
+
+test("resolves and validates persisted theme", () => {
+  const light = resolveConfig({ argv: [], env: {}, userDataDir: "/tmp/theme", readSettings: () => ({ theme: "light" }) });
+  const dark = resolveConfig({ argv: [], env: {}, userDataDir: "/tmp/theme", readSettings: () => ({ theme: "dark" }) });
+  const invalid = resolveConfig({ argv: [], env: {}, userDataDir: "/tmp/theme", readSettings: () => ({ theme: "neon" }) });
+  assert.equal(light.theme, "light");
+  assert.equal(dark.theme, "dark");
+  assert.equal(invalid.theme, "system");
+});

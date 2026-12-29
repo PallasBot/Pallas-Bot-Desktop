@@ -3,6 +3,8 @@
 const {
   app,
   BrowserWindow,
+  WebContentsView,
+  nativeTheme,
   Menu,
   Tray,
   clipboard,
@@ -27,14 +29,16 @@ const { checkCancelled, createLogger, findUvBinary, inspectExistingBackend, path
 const { DEFAULT_CONSOLE_URL, buildHealthUrl, normalizeConsoleUrl, resolveConfig, updateSettingsFile } = require("./lib/config.cjs");
 const { createBackendManager } = require("./lib/backend.cjs");
 const { checkForDesktopUpdate } = require("./lib/updater.cjs");
+const { resolveLogSources, readLogChunk } = require("./lib/logs.cjs");
 const {
   defaultBackendLaunch,
   detectBackendInstallation,
   isPallasBotDir,
 } = require("./lib/detect.cjs");
 
+const TITLEBAR_HEIGHT = 40;
 const APP_NAME = "Pallas-Bot";
-const LOADING_PAGE = path.join(__dirname, "loading.html");
+const LOADING_PAGE = path.join(__dirname, "dist-renderer", "index.html");
 const LOADING_URL = pathToFileURL(LOADING_PAGE).href;
 const LOGO_PATH = path.join(__dirname, "assets", "icon.png");
 
@@ -46,6 +50,11 @@ let logDir = "";
 let logFile = "";
 let quitting = false;
 let consoleReady = false;
+let consoleView = null;
+let loadedConsoleUrl = "";
+let activeView = "home";
+let overlayVisible = false;
+let initialLoginKey = null;
 let healthMessage = "";
 let loadGeneration = 0;
 let trayMenuDirty = false;
@@ -90,16 +99,17 @@ async function resolveRedirectTag(repo) {
 function prefetchLatestReleaseInfo() {
   if (releaseInfoFetching || latestReleaseInfo || config?.smokeTest) return;
   releaseInfoFetching = true;
+  sendStatus();
   void Promise.all([
     resolveRedirectTag("PallasBot/Pallas-Bot"),
     resolveRedirectTag("PallasBot/Pallas-Bot-WebUI"),
   ]).then(([bot, webui]) => {
     if (bot || webui) {
       latestReleaseInfo = { bot: bot || "", webui: webui || "" };
-      sendStatus();
     }
   }).finally(() => {
     releaseInfoFetching = false;
+    sendStatus();
   });
 }
 
@@ -256,6 +266,11 @@ function buildStatus(extra = {}) {
     consoleUrl: config?.consoleUrl ?? "",
     healthUrl: config?.healthUrl ?? "",
     consoleReady,
+    activeView,
+    windowMaximized: Boolean(mainWindow?.isMaximized?.()),
+    initialLoginKey,
+    closePromptOpen,
+    releaseInfoFetching,
     healthMessage,
     backend: backendStatus,
     backendDir: config?.backendCwd || null,
@@ -266,6 +281,7 @@ function buildStatus(extra = {}) {
     closeActionConfirmed: config?.closeActionConfirmed ?? false,
     autoStartBackend: config?.autoStartBackend ?? false,
     autoLaunch: config?.autoLaunch ?? false,
+    theme: config?.theme ?? "system",
     canAutoLaunch: canAutoLaunch(),
     availableUpdate,
     latestReleaseInfo,
@@ -310,7 +326,12 @@ function setupBackendManager() {
     logFile: path.join(logDir, "backend.log"),
     gracefulStop,
     canStart: () => !quitting && !shutdownInProgress,
-    onStatus: () => {
+    onStatus: status => {
+      if (consoleReady && !status.running && status.lastError && isLocalConsoleUrl()) {
+        loadedConsoleUrl = "";
+        consoleUnavailable();
+        return;
+      }
       trayMenuDirty = true;
       sendStatus();
     },
@@ -447,10 +468,10 @@ async function checkHealth() {
   }
 }
 
-async function showLoadingPage({ force = false } = {}) {
+async function showLoadingPage() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const current = mainWindow.webContents.getURL();
-  if (!force && current === LOADING_URL) return;
+  if (current === LOADING_URL) return;
   await mainWindow.loadFile(LOADING_PAGE).catch((error) => {
     log(`failed to load loading page: ${error?.message || error}`);
   });
@@ -469,32 +490,21 @@ function readInitialLoginKey() {
   }
 }
 
-async function promptInitialLoginKeyIfNeeded() {
-  if (config?.smokeTest || !mainWindow || mainWindow.isDestroyed()) return;
+function promptInitialLoginKeyIfNeeded() {
+  if (config?.smokeTest || !mainWindow || mainWindow.isDestroyed() || !isLocalConsoleUrl()) return;
   const info = readInitialLoginKey();
   if (!info || announcedInitialKeyPath === info.filePath) return;
   announcedInitialKeyPath = info.filePath;
+  initialLoginKey = info;
+  setOverlayVisible(true);
   trayMenuDirty = true;
-  updateTrayMenu();
-  const res = await dialog.showMessageBox(mainWindow, {
-    type: "info",
-    title: "初始登录密钥",
-    message: "控制台已生成初始登录密钥",
-    detail: `首次登录请使用以下密钥（登录后可在左下角「更换登录密钥」修改）：\n\n${info.key}\n\n也可随时在系统托盘菜单中复制。`,
-    buttons: ["复制密钥并继续", "知道了"],
-    defaultId: 0,
-    cancelId: 1,
-    noLink: true,
-  });
-  if (res.response === 0 && clipboard && typeof clipboard.writeText === "function") {
-    clipboard.writeText(info.key);
-  }
+  sendStatus();
 }
 
 async function ensureConsole({ force = false, allowAutoStart = true } = {}) {
   if (setupTask || quitting) return;
+  if (force && consoleReady) consoleUnavailable();
   const generation = ++loadGeneration;
-  if (force) consoleReady = false;
   if (consoleReady) {
     sendStatus();
     return;
@@ -505,15 +515,9 @@ async function ensureConsole({ force = false, allowAutoStart = true } = {}) {
   let startedBackend = false;
   while (!quitting && generation === loadGeneration) {
     const healthy = await checkHealth();
-    if (generation !== loadGeneration) return;
+    if (generation !== loadGeneration || quitting) return;
     if (healthy) {
-      consoleReady = true;
-      setSetup(null);
-      log(`backend ready, loading ${config.consoleUrl}`);
-      await mainWindow?.loadURL(config.consoleUrl).catch((error) => {
-        log(`failed to load console: ${error?.message || error}`);
-      });
-      void promptInitialLoginKeyIfNeeded();
+      await displayConsole();
       return;
     }
 
@@ -577,6 +581,210 @@ function isConsoleUrl(url) {
   }
 }
 
+function windowBackground() {
+  const dark = config.theme === "dark" || (config.theme === "system" && nativeTheme?.shouldUseDarkColors);
+  return dark ? "#141416" : "#fcfcfc";
+}
+
+function webPreferences() {
+  return {
+    preload: path.join(__dirname, "preload.cjs"),
+    contextIsolation: true,
+    nodeIntegration: false,
+    sandbox: true,
+  };
+}
+
+function guardNavigation(contents, allowed) {
+  contents.setWindowOpenHandler(({ url }) => {
+    openExternalUrl(url);
+    return { action: "deny" };
+  });
+  const intercept = (event, url) => {
+    if (allowed(url)) return;
+    event.preventDefault();
+    openExternalUrl(url);
+  };
+  contents.on("will-redirect", intercept);
+  contents.on("will-navigate", intercept);
+}
+
+function syncConsoleViewBounds() {
+  if (!consoleView || !mainWindow || mainWindow.isDestroyed()) return;
+  const visible = consoleReady && activeView === "console" && !overlayVisible && !shutdownInProgress;
+  if (visible) {
+    const { width, height } = mainWindow.getContentBounds();
+    consoleView.setBounds({
+      x: 0,
+      y: TITLEBAR_HEIGHT,
+      width,
+      height: Math.max(0, height - TITLEBAR_HEIGHT),
+    });
+  }
+  consoleView.setVisible(visible);
+}
+
+function setActiveView(view) {
+  if (!["home", "settings", "logs", "console"].includes(view) || (view === "console" && !consoleReady)) {
+    return { ok: false, error: "当前视图不可用。" };
+  }
+  activeView = view;
+  if (view === "settings") prefetchLatestReleaseInfo();
+  syncConsoleViewBounds();
+  const contents = mainWindow?.webContents;
+  if (contents && !contents.isDestroyed() && contents.getURL() === LOADING_URL) {
+    contents.send("desktop:navigate-view", view);
+  }
+  sendStatus();
+  return { ok: true };
+}
+
+function setOverlayVisible(visible) {
+  overlayVisible = Boolean(visible || closePromptOpen || initialLoginKey);
+  syncConsoleViewBounds();
+}
+
+function consoleUnavailable() {
+  ++loadGeneration;
+  consoleReady = false;
+  trayMenuDirty = true;
+  if (activeView === "console") activeView = "home";
+  syncConsoleViewBounds();
+  sendStatus();
+}
+
+function consoleLoadFailed(contents, message) {
+  if (contents !== consoleView?.webContents || !consoleReady || quitting) return;
+  healthMessage = message || "页面加载失败";
+  loadedConsoleUrl = "";
+  consoleUnavailable();
+  const generation = loadGeneration;
+  setTimeout(() => {
+    if (generation === loadGeneration) void ensureConsole({ force: true });
+  }, 1000);
+}
+
+function finishSmokeTest(contents) {
+  const url = contents.getURL();
+  if (!config.smokeTest || !isConsoleUrl(url)) return;
+  log(`smoke test loaded ${url}`);
+  setTimeout(() => {
+    quitting = true;
+    const finish = () => app.exit(0);
+    if (backend?.isRunning()) {
+      void backend.stopAndWait(2500, 1500).finally(finish);
+    } else {
+      finish();
+    }
+  }, 300);
+}
+
+function ensureConsoleView() {
+  if (!mainWindow || mainWindow.isDestroyed() || typeof WebContentsView !== "function") return null;
+  if (consoleView && !consoleView.webContents.isDestroyed()) return consoleView;
+  consoleView = new WebContentsView({ webPreferences: webPreferences() });
+  consoleView.setVisible(false);
+  consoleView.setBackgroundColor?.(windowBackground());
+  mainWindow.contentView.addChildView(consoleView);
+  const contents = consoleView.webContents;
+  guardNavigation(contents, isConsoleUrl);
+  contents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
+    if (!isMainFrame || code === -3) return;
+    log(`did-fail-load url=${url} code=${code} description=${description}`);
+    consoleLoadFailed(contents, description);
+  });
+  contents.on("did-finish-load", () => finishSmokeTest(contents));
+  loadedConsoleUrl = "";
+  return consoleView;
+}
+
+function disposeConsoleView() {
+  const view = consoleView;
+  consoleView = null;
+  initialLoginKey = null;
+  announcedInitialKeyPath = "";
+  setOverlayVisible(false);
+  loadedConsoleUrl = "";
+  if (!view || view.webContents.isDestroyed()) return;
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.contentView.removeChildView(view);
+  view.webContents.close();
+}
+
+async function displayConsole() {
+  const view = ensureConsoleView();
+  if (!view) return;
+  consoleReady = true;
+  setup = null;
+  trayMenuDirty = true;
+  promptInitialLoginKeyIfNeeded();
+  const contents = view.webContents;
+  const target = config.consoleUrl;
+  const load = loadedConsoleUrl !== target;
+  if (load) log(`backend ready, loading ${target}`);
+  const pending = load ? contents.loadURL(target) : null;
+  setActiveView("console");
+  if (!pending) return;
+  try {
+    await pending;
+    if (contents === consoleView?.webContents && consoleReady) loadedConsoleUrl = target;
+  } catch (error) {
+    if (error.code !== "ERR_ABORTED") consoleLoadFailed(contents, error.message);
+  }
+}
+
+function reloadConsole() {
+  if (consoleReady && consoleView) {
+    consoleView.webContents.reload();
+  } else {
+    detectionAttempted = false;
+    void ensureConsole({ force: true });
+  }
+  return { ok: true };
+}
+
+function handleWindowClose(event) {
+  if (quitting) return;
+  event.preventDefault();
+  if (setupTask) {
+    if (config.closeToTray && tray) mainWindow.hide();
+    else mainWindow.minimize();
+    return;
+  }
+  if (!tray || config.disableTray || config.closeActionConfirmed) {
+    if (tray && !config.disableTray && config.closeToTray) mainWindow.hide();
+    else app.quit();
+    return;
+  }
+  if (closePromptOpen) return;
+  closePromptOpen = true;
+  showMainWindow();
+  setOverlayVisible(true);
+  mainWindow.webContents.send("desktop:prompt-close");
+}
+
+function confirmClose(choice) {
+  if (!closePromptOpen || !["tray", "quit", "cancel"].includes(choice?.action)) {
+    return { ok: false, error: "无效的关闭操作。" };
+  }
+  const { action, remember } = choice;
+  if (action !== "cancel" && remember === true) {
+    const patch = { closeToTray: action === "tray", closeActionConfirmed: true };
+    try {
+      updateSettingsFile(config.settingsPath, patch);
+      Object.assign(config, patch);
+      updateTrayMenu();
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  }
+  closePromptOpen = false;
+  setOverlayVisible(false);
+  sendStatus();
+  if (action === "tray") mainWindow.hide();
+  if (action === "quit") app.quit();
+  return { ok: true };
+}
+
 function createWindow() {
   const icon = nativeImage.createFromPath(LOGO_PATH);
   mainWindow = new BrowserWindow({
@@ -588,132 +796,35 @@ function createWindow() {
     title: APP_NAME,
     icon: icon.isEmpty() ? undefined : icon,
     autoHideMenuBar: true,
-    webPreferences: {
-      preload: path.join(__dirname, "preload.cjs"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
+    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" } : { frame: false }),
+    backgroundColor: windowBackground(),
+    webPreferences: webPreferences(),
   });
 
   mainWindow.once("ready-to-show", () => {
     mainWindow?.show();
     if (config.openDevTools) mainWindow?.webContents.openDevTools({ mode: "detach" });
   });
-
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    openExternalUrl(url);
-    return { action: "deny" };
-  });
-
-  mainWindow.webContents.on("will-redirect", (event, url) => {
-    if (!isConsoleUrl(url)) {
-      event.preventDefault();
-      openExternalUrl(url);
-    }
-  });
-
-  mainWindow.webContents.on("will-navigate", (event, url) => {
-    if (url === LOADING_URL) return;
-    if (isConsoleUrl(url)) return;
-    event.preventDefault();
-    openExternalUrl(url);
-  });
-
-  mainWindow.webContents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
-    if (!isMainFrame || code === -3) return;
-    log(`did-fail-load url=${url} code=${code} description=${description}`);
-    if (config && consoleReady) {
-      consoleReady = false;
-      healthMessage = description || "页面加载失败";
-      void showLoadingPage({ force: true }).then(() => {
-        sendStatus();
-        setTimeout(() => void ensureConsole({ force: true }), 1000);
-      });
-    }
-  });
-
+  guardNavigation(mainWindow.webContents, url => url === LOADING_URL);
   mainWindow.webContents.on("did-finish-load", () => {
-    const url = mainWindow?.webContents.getURL() ?? "";
-    if (shutdownInProgress && url === LOADING_URL) {
+    setOverlayVisible(false);
+    sendStatus();
+    if (closePromptOpen) mainWindow.webContents.send("desktop:prompt-close");
+  });
+  for (const name of ["resize", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) {
+    mainWindow.on(name, () => {
+      syncConsoleViewBounds();
       sendStatus();
-    }
-    if (config?.smokeTest && url.startsWith(config.consoleUrl.replace(/\/$/, ""))) {
-      log(`smoke test loaded ${url}`);
-      setTimeout(() => {
-        quitting = true;
-        const finish = () => app.exit(0);
-        if (backend?.isRunning()) {
-          void backend.stopAndWait(2500, 1500).finally(finish);
-        } else {
-          finish();
-        }
-      }, 300);
-    }
-  });
-
-  mainWindow.on("close", (event) => {
-    if (quitting) return;
-    if (setupTask) {
-      event.preventDefault();
-      if (config?.closeToTray && tray) mainWindow?.hide();
-      return;
-    }
-    if (!tray || config?.disableTray) return;
-    if (!config?.closeActionConfirmed) {
-      event.preventDefault();
-      if (closePromptOpen) return;
-      closePromptOpen = true;
-      void dialog.showMessageBox(mainWindow, {
-        type: "question",
-        title: "关闭 Pallas-Bot",
-        message: "关闭窗口时要最小化到系统托盘，还是直接退出？",
-        detail: "最小化到托盘后，Bot 将继续在后台运行；直接退出会同时停止由桌面应用启动的托管后端。",
-        buttons: ["最小化到托盘", "直接退出", "取消"],
-        defaultId: 0,
-        cancelId: 2,
-        checkboxLabel: "记住我的选择（以后可在托盘菜单修改）",
-        checkboxChecked: true,
-        noLink: true,
-      }).then(({ response, checkboxChecked }) => {
-        closePromptOpen = false;
-        if (response === 2) return;
-        const minimize = response === 0;
-        if (checkboxChecked) {
-          try {
-            updateSettingsFile(config.settingsPath, { closeToTray: minimize, closeActionConfirmed: true });
-            config.closeToTray = minimize;
-            config.closeActionConfirmed = true;
-            updateTrayMenu();
-          } catch (error) {
-            log(`save close action failed: ${error?.message || error}`);
-          }
-        }
-        if (minimize) {
-          mainWindow?.hide();
-        } else {
-          quitting = true;
-          app.quit();
-        }
-      }).catch(() => {
-        closePromptOpen = false;
-      });
-      return;
-    }
-    if (config?.closeToTray) {
-      event.preventDefault();
-      mainWindow?.hide();
-    }
-  });
-
+    });
+  }
+  mainWindow.on("close", handleWindowClose);
   mainWindow.on("closed", () => {
     mainWindow = null;
+    disposeConsoleView();
+    ++loadGeneration;
+    consoleReady = false;
   });
-
-  void showLoadingPage({ force: true }).then(() => {
-    sendStatus();
-    void ensureConsole();
-  });
+  void showLoadingPage().then(() => ensureConsole());
 }
 
 function setTraySetting(key, menuItem, apply) {
@@ -765,14 +876,14 @@ function backendLogsDir() {
   return "";
 }
 
-async function openDesktopSettingsView() {
-  prefetchLatestReleaseInfo();
+function openDesktopSettingsView() {
   showMainWindow();
-  await showLoadingPage({ force: true });
-  sendStatus();
-  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-    mainWindow.webContents.send("desktop:navigate-view", "settings");
-  }
+  setActiveView("settings");
+}
+
+function showConsoleOrHome() {
+  showMainWindow();
+  setActiveView(consoleReady ? "console" : "home");
 }
 
 function updateTrayMenu() {
@@ -794,7 +905,7 @@ function updateTrayMenu() {
       { label: `发现新版本 ${update.tag}（前往下载）`, click: () => openExternalUrl(update.url) },
       { type: "separator" },
     ] : []),
-    { label: "显示 Pallas-Bot", click: () => showMainWindow() },
+    { label: "显示 Pallas-Bot", click: showConsoleOrHome },
     ...(initialKey ? [{
       label: "复制初始登录密钥",
       click: () => {
@@ -805,13 +916,7 @@ function updateTrayMenu() {
     }] : []),
     {
       label: "重新加载控制台",
-      click: () => {
-        if (consoleReady && mainWindow) {
-          mainWindow.webContents.reload();
-        } else {
-          void ensureConsole({ force: true });
-        }
-      },
+      click: reloadConsole,
     },
     {
       label: "停止后端",
@@ -837,12 +942,16 @@ function updateTrayMenu() {
       label: "选择后端安装目录…",
       click: () => {
         showMainWindow();
-        void chooseBackendDir();
+        void chooseBackendDir().then(result => {
+          if (!result.error || !mainWindow || mainWindow.isDestroyed()) return;
+          setActiveView("home");
+          mainWindow.webContents.send("desktop:action-error", result.error);
+        });
       },
     },
     ...(installLayout ? [{
       label: "返回首次设置…",
-      enabled: !setupTask && !setup,
+      enabled: !setupTask && !setup && !componentUpdate?.running,
       click: () => {
         showMainWindow();
         void resetToSetup();
@@ -905,7 +1014,7 @@ function createTray() {
     const trayIcon = source.isEmpty() ? source : source.resize({ width: 16, height: 16 });
     tray = new Tray(trayIcon);
     tray.setToolTip(APP_NAME);
-    tray.on("click", () => showMainWindow());
+    tray.on("click", showConsoleOrHome);
     trayMenuDirty = true;
     updateTrayMenu();
   } catch (error) {
@@ -974,8 +1083,7 @@ async function startBackend() {
     return { ok: true };
   }
   log("starting managed backend on user request");
-  consoleReady = false;
-  await showLoadingPage({ force: true });
+  consoleUnavailable();
   const status = backend.start();
   sendStatus();
   if (status.lastError || !status.running) return { ok: false, error: status.lastError || "后端未启动。" };
@@ -985,11 +1093,10 @@ async function startBackend() {
 
 async function stopBackendAction() {
   if (setupTask || componentUpdate?.running) return { ok: false, error: "请等待当前任务完成。" };
+  ++loadGeneration;
   await stopConfiguredLocalBackend();
-  consoleReady = false;
-  trayMenuDirty = true;
-  await showLoadingPage({ force: true });
-  sendStatus();
+  loadedConsoleUrl = "";
+  consoleUnavailable();
   return { ok: true };
 }
 
@@ -1003,9 +1110,8 @@ async function restartBackend() {
     return { ok: false, error: "未找到本地 Pallas-Bot 安装目录，请先选择安装目录" };
   }
   log("restarting managed backend");
-  consoleReady = false;
-  await showLoadingPage({ force: true });
-  sendStatus();
+  loadedConsoleUrl = "";
+  consoleUnavailable();
   if (quitting || shutdownInProgress) return { ok: false, error: "桌面应用正在退出。" };
   const status = await backend.restart();
   if (status.lastError || !status.running) return { ok: false, error: status.lastError || "后端未启动。" };
@@ -1028,13 +1134,7 @@ async function chooseBackendDir() {
     return { ok: false, error: "这个目录的首次设置尚未完成，请先重试准备。" };
   }
   if (!isPallasBotDir(dir)) {
-    await dialog.showMessageBox(mainWindow, {
-      type: "warning",
-      title: "目录无效",
-      message: "所选目录不是 Pallas-Bot 安装目录",
-      detail: "需要包含 pyproject.toml（或 bot.py）以及 pallas 目录。",
-    });
-    return { ok: false, error: "invalid_dir" };
+    return { ok: false, error: "请选择包含 pallas 目录以及 pyproject.toml 或 bot.py 的 Pallas-Bot 安装目录。" };
   }
   try {
     const patch = { backendCwd: dir };
@@ -1055,7 +1155,9 @@ async function chooseBackendDir() {
     log(`save settings failed: ${error?.message || error}`);
     return { ok: false, error: error.message };
   }
+  disposeConsoleView();
   config.backendCwd = dir;
+  consoleUnavailable();
   setSetup(null);
   if (autoDetectedCommand) {
     config.backendCommand = "";
@@ -1066,9 +1168,6 @@ async function chooseBackendDir() {
   detection = null;
   log(`selected backend directory ${dir}`);
   await resolveDetectedBackend({ explicitCwd: dir, force: true });
-  consoleReady = false;
-  await showLoadingPage({ force: true });
-  sendStatus();
   void ensureConsole({ force: true, allowAutoStart: false });
   return { ok: true, backendDir: dir, detection: detection?.source ?? null };
 }
@@ -1172,6 +1271,7 @@ async function setupFetch(proxySession, proxyUrl) {
 }
 
 function setConsoleUrl(consoleUrl) {
+  if (config.consoleUrl !== consoleUrl) disposeConsoleView();
   config.consoleUrl = consoleUrl;
   config.origin = new URL(consoleUrl).origin;
   config.healthUrl = buildHealthUrl(consoleUrl);
@@ -1182,7 +1282,7 @@ async function resetToSetup(event) {
     return { ok: false, error: "无法从此页面返回首次设置。" };
   }
   if (!installLayout) return { ok: false, error: "当前版本不支持首次设置向导。" };
-  if (setupTask) return { ok: false, error: "请等待当前设置完成。" };
+  if (setupTask || componentUpdate?.running) return { ok: false, error: "请等待当前任务完成。" };
   if (backend?.isRunning() && !await backend.stopAndWait(3000, 1500)) {
     return { ok: false, error: "未能确认后端已停止，请稍后重试。" };
   }
@@ -1197,7 +1297,7 @@ async function resetToSetup(event) {
     log(`reset settings failed: ${error?.message || error}`);
     return { ok: false, error: error.message };
   }
-  ++loadGeneration;
+  disposeConsoleView();
   setConsoleUrl(DEFAULT_CONSOLE_URL);
   config.backendCwd = "";
   config.backendCommand = "";
@@ -1206,11 +1306,11 @@ async function resetToSetup(event) {
   detection = { source: "none" };
   detectionAttempted = true;
   backend = null;
-  consoleReady = false;
+  consoleUnavailable();
   healthMessage = "";
   selectedSetupDir = "";
   trayMenuDirty = true;
-  await showLoadingPage({ force: true });
+  setActiveView("home");
   const dir = installLayout.backendDir;
   try {
     setSetup({ phase: "offer", ...setupDirectoryInfo(dir) });
@@ -1251,7 +1351,7 @@ function startFirstRun(event, input) {
   ++loadGeneration;
   trayMenuDirty = true;
   setupAbortController = new AbortController();
-  setSetup(setupStatus("running", "connection", info.reuseConfig && !overwriteConfig));
+  setSetup({ ...info, ...setupStatus("running", "connection", info.reuseConfig) });
   setupTask = performSetup(info, choice, { ...options, overwriteConfig }, setupAbortController.signal);
   return setupTask;
 }
@@ -1288,11 +1388,11 @@ async function performSetup(info, choice, options, signal) {
       layout, dbChoice: dbChoiceWithToken, overwriteConfig: Boolean(options.overwriteConfig), network, consolePort, signal, fetchImpl, log: logLine,
       onStage(next) {
         stage = next;
-        setSetup(setupStatus("running", stage, info.reuseConfig));
+        setSetup({ ...info, ...setupStatus("running", stage, info.reuseConfig) });
       },
       onProgress(progress) {
         const detail = scrubSetupLog(progress.detail || "", choice, network);
-        setSetup(setupStatus("running", stage, info.reuseConfig, null, { ...progress, detail }));
+        setSetup({ ...info, ...setupStatus("running", stage, info.reuseConfig, null, { ...progress, detail }) });
       },
     });
     fs.rmSync(pendingPath, { force: true });
@@ -1332,8 +1432,71 @@ async function performSetup(info, choice, options, signal) {
   }
 }
 
+function registerShellHandlers() {
+  function handle(channel, action) {
+    ipcMain.handle(`desktop:${channel}`, (event, value) => {
+      if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) {
+        return { ok: false, error: "仅桌面窗口可执行此操作。" };
+      }
+      return action(value) ?? { ok: true };
+    });
+  }
+  handle("window-minimize", () => mainWindow.minimize());
+  handle("window-toggle-maximize", () => {
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+  });
+  handle("window-close", () => mainWindow.close());
+  handle("set-active-view", setActiveView);
+  handle("set-overlay-visible", setOverlayVisible);
+  handle("reload-console", reloadConsole);
+  handle("open-console", () => consoleReady ? setActiveView("console") : reloadConsole());
+  handle("open-console-external", async () => {
+    await shell.openExternal(config.consoleUrl);
+    return { ok: true };
+  });
+  handle("copy-text", text => {
+    if (typeof text !== "string") return { ok: false, error: "复制内容无效。" };
+    clipboard.writeText(text);
+  });
+  handle("confirm-close", confirmClose);
+  handle("dismiss-initial-key", () => {
+    initialLoginKey = null;
+    setOverlayVisible(false);
+    sendStatus();
+  });
+}
+
 function registerIpcHandlers() {
-  ipcMain.handle("desktop:get-status", () => buildStatus());
+  registerShellHandlers();
+  ipcMain.handle("desktop:get-status", event => {
+    const trusted = trustedSetupSender(event, mainWindow?.webContents, LOADING_URL);
+    return buildStatus(trusted ? {} : { initialLoginKey: null });
+  });
+  ipcMain.handle("desktop:get-log-sources", event => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) return [];
+    return resolveLogSources({
+      logDir,
+      installLogFile: installLayout?.logFile,
+      backendLogsDir: backendLogsDir(),
+    });
+  });
+  ipcMain.handle("desktop:read-log", (event, params) => {
+    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) {
+      return { exists: false, reset: true, offset: 0, size: 0, lines: [], truncated: false };
+    }
+    const sourceId = params?.sourceId;
+    if (typeof sourceId !== "string") {
+      return { exists: false, reset: true, offset: 0, size: 0, lines: [], truncated: false };
+    }
+    const source = resolveLogSources({
+      logDir,
+      installLogFile: installLayout?.logFile,
+      backendLogsDir: backendLogsDir(),
+    }).find(item => item.id === sourceId);
+    if (!source) return { exists: false, reset: true, offset: 0, size: 0, lines: [], truncated: false };
+    return readLogChunk(source.filePath, { offset: params?.offset ?? null });
+  });
   ipcMain.handle("desktop:setup-local", startFirstRun);
   ipcMain.handle("desktop:reset-to-setup", resetToSetup);
   ipcMain.handle("desktop:choose-setup-backend-dir", chooseSetupBackendDir);
@@ -1355,15 +1518,7 @@ function registerIpcHandlers() {
     void ensureConsole({ force: true });
     return { ok: true };
   });
-  ipcMain.handle("desktop:reload", () => {
-    if (consoleReady && mainWindow) {
-      mainWindow.webContents.reload();
-    } else {
-      detectionAttempted = false;
-      void ensureConsole({ force: true });
-    }
-    return { ok: true };
-  });
+  ipcMain.handle("desktop:reload", reloadConsole);
   ipcMain.handle("desktop:start-backend", () => startBackend());
   ipcMain.handle("desktop:stop-backend", () => stopBackendAction());
   ipcMain.handle("desktop:restart-backend", () => restartBackend());
@@ -1390,6 +1545,8 @@ function registerIpcHandlers() {
     try {
       if (target === "bot") {
         await stopConfiguredLocalBackend();
+        loadedConsoleUrl = "";
+        consoleUnavailable();
       }
       const fetchImpl = await setupFetch(null, "");
       const uvPath = config.backendCommand || (installLayout?.uvDir ? findUvBinary(installLayout.uvDir) : "") || "uv";
@@ -1443,10 +1600,9 @@ function registerIpcHandlers() {
       return { ok: false, error: error.message };
     }
     setConsoleUrl(normalized);
-    setSetup(null);
-    consoleReady = false;
+    setup = null;
+    consoleUnavailable();
     log(`updated consoleUrl to ${normalized}`);
-    sendStatus();
     void ensureConsole({ force: true });
     return { ok: true, consoleUrl: normalized };
   });
@@ -1480,6 +1636,10 @@ function registerIpcHandlers() {
       if (!canAutoLaunch()) return { ok: false, error: "当前环境不支持开机自启。" };
       nextPatch.autoLaunch = Boolean(patch.autoLaunch);
     }
+    if ("theme" in patch) {
+      if (!["system", "light", "dark"].includes(patch.theme)) return { ok: false, error: "主题设置无效。" };
+      nextPatch.theme = patch.theme;
+    }
     if (Object.keys(nextPatch).length === 0) return { ok: true };
     const prevAutoLaunch = Boolean(config.autoLaunch);
     let appliedAutoLaunch = false;
@@ -1490,6 +1650,7 @@ function registerIpcHandlers() {
       }
       updateSettingsFile(config.settingsPath, nextPatch);
       Object.assign(config, nextPatch);
+      if (nextPatch.theme) applyWindowTheme();
     } catch (error) {
       log(`update desktop settings failed: ${error?.message || error}`);
       if (appliedAutoLaunch) {
@@ -1503,17 +1664,6 @@ function registerIpcHandlers() {
     }
     updateTrayMenu();
     sendStatus();
-    return { ok: true };
-  });
-  ipcMain.handle("desktop:open-console", async (event) => {
-    if (!trustedSetupSender(event, mainWindow?.webContents, LOADING_URL)) return { ok: false };
-    if (!consoleReady || !mainWindow || mainWindow.isDestroyed()) {
-      void ensureConsole({ force: true });
-      return { ok: true };
-    }
-    await mainWindow.loadURL(config.consoleUrl).catch((error) => {
-      log(`failed to return to console: ${error?.message || error}`);
-    });
     return { ok: true };
   });
   ipcMain.handle("desktop:open-external", (event, url) => {
@@ -1545,6 +1695,12 @@ function registerIpcHandlers() {
     app.quit();
     return true;
   });
+}
+
+function applyWindowTheme() {
+  if (nativeTheme) nativeTheme.themeSource = config.theme;
+  mainWindow?.setBackgroundColor?.(windowBackground());
+  consoleView?.setBackgroundColor?.(windowBackground());
 }
 
 async function onReady() {
@@ -1579,6 +1735,7 @@ async function onReady() {
 
   registerIpcHandlers();
   configureApplicationMenu();
+  applyWindowTheme();
   createWindow();
   createTray();
 
@@ -1599,6 +1756,7 @@ async function onReady() {
     void checkForDesktopUpdate({ currentVersion: app.getVersion() }).then((update) => {
       if (!update.hasUpdate) return;
       availableUpdate = update;
+      sendStatus();
       log(`desktop update available: ${update.tag}`);
       updateTrayMenu();
     });
@@ -1624,7 +1782,8 @@ if (!hasLock) {
     shutdownInProgress = true;
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (!mainWindow.isVisible()) mainWindow.show();
-      void showLoadingPage({ force: false }).finally(() => sendStatus());
+      syncConsoleViewBounds();
+      sendStatus();
     }
     void stopConfiguredLocalBackend().finally(() => {
       shutdownComplete = true;

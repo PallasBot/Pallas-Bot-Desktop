@@ -1,0 +1,318 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+  font-family: "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  font-size: 14px;
+  line-height: 1.55;
+  --bg: light-dark(#fcfcfc, #141416);
+  --panel: light-dark(hsl(0 0% 98%), hsl(240 6% 10%));
+  --card: light-dark(white, hsl(240 6% 12%));
+  --text: light-dark(hsl(222 47% 11%), hsl(240 5% 96%));
+  --muted: light-dark(hsl(240 4% 40%), hsl(240 4% 64%));
+  --hover: light-dark(hsl(240 4% 93%), hsl(240 5% 16%));
+  --line: light-dark(hsl(240 4% 88%), hsl(240 4% 20%));
+  --input: light-dark(hsl(240 4% 83%), hsl(240 4% 26%));
+  --primary: light-dark(hsl(263 70% 58%), hsl(258 90% 76%));
+  --on-primary: light-dark(white, hsl(260 20% 10%));
+  --danger: light-dark(#be343f, #ff858d);
+  --success: light-dark(#10835a, #6cdbad);
+  --tint: color-mix(in srgb, var(--primary) 9%, transparent);
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  color: var(--text);
+  background: var(--bg);
+  accent-color: var(--primary);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+html,
+body,
+#root,
+.shell {
+  height: 100%;
+  overflow: hidden;
+}
+
+.shell {
+  display: grid;
+  grid-template-rows: 40px minmax(0, 1fr);
+}
+
+main {
+  overflow: auto;
+  scrollbar-color: var(--input) transparent;
+  scrollbar-gutter: stable both-edges;
+}
+
+h1,
+h2,
+legend,
+strong {
+  font-weight: 600;
+}
+
+h1 {
+  font-size: 25px;
+  letter-spacing: -0.025em;
+}
+
+h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 17px;
+}
+
+h2 svg {
+  width: 19px;
+  height: 19px;
+  color: var(--primary);
+}
+
+p,
+small,
+dt {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+}
+
+h2 + p {
+  margin-top: 6px;
+}
+
+svg {
+  flex: none;
+}
+
+button,
+summary,
+select,
+input[type="checkbox"],
+.choice {
+  cursor: pointer;
+}
+
+button,
+input,
+select,
+.choice {
+  transition:
+    background-color 160ms var(--ease),
+    color 160ms var(--ease),
+    border-color 160ms var(--ease),
+    box-shadow 160ms var(--ease);
+}
+
+button {
+  user-select: none;
+  white-space: nowrap;
+}
+
+button:disabled,
+input:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex: none;
+  min-height: 35px;
+  padding: 6px 13px;
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+}
+
+.btn-quiet {
+  color: var(--muted);
+  border-color: transparent;
+  background: transparent;
+}
+
+.btn-secondary:enabled:hover,
+.btn-quiet:enabled:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.btn-primary {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: transparent;
+}
+
+.btn-primary:enabled:hover {
+  background: color-mix(in srgb, var(--primary) 90%, var(--text));
+}
+
+.error,
+.btn-danger {
+  color: var(--danger);
+}
+
+.btn-danger:hover {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+.success {
+  color: var(--success);
+}
+
+.actions,
+.spread,
+.row,
+.check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.actions {
+  flex-wrap: wrap;
+}
+
+.spread,
+.row {
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.stack > h2 + p {
+  margin-top: -10px;
+}
+
+.check {
+  font-size: 13px;
+}
+
+.check input {
+  width: 15px;
+  height: 15px;
+}
+
+input:not([type="checkbox"], [type="radio"]),
+select {
+  width: 100%;
+  min-width: 0;
+  height: 37px;
+  padding: 0 11px;
+  border: 1px solid var(--input);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+input:not([type="checkbox"], [type="radio"]):focus,
+select:focus {
+  border-color: var(--primary);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--tint);
+}
+
+input[readonly] {
+  color: var(--muted);
+}
+
+.progress-group {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.progress {
+  height: 6px;
+  overflow: hidden;
+  margin-top: 10px;
+  background: var(--line);
+  border-radius: 6px;
+}
+
+.progress i {
+  display: block;
+  height: 100%;
+  background: var(--primary);
+  border-radius: inherit;
+  transition: width 250ms var(--ease);
+}
+
+.progress:not([aria-valuenow]) i {
+  width: 38%;
+  animation: slide 1.35s ease-in-out infinite;
+}
+
+.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 100%;
+  color: var(--muted);
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(270%);
+  }
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}

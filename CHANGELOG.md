@@ -1,5 +1,20 @@
 # Pallas-Bot Desktop
 
+## [0.1.0-beta.9](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.9)
+
+### Added
+
+- 桌面端渲染层全面升级为 React 19 + TypeScript + Vite + Tailwind CSS v4 架构，设计语言与明暗配色对齐 `Pallas-Bot-WebUI`，支持在桌面端一键切换「跟随系统 / 浅色 / 深色」主题并持久化。
+- 新增无边框融合标题栏与 `WebContentsView` 常驻保活壳层：顶部常驻后端状态呼吸灯、视图切换（控制台 / 启动与连接 / 运行日志 / 桌面设置）及快捷启停/刷新操作，切去设置或日志再返回控制台不刷新、不丢失页面状态。
+- 新增内置只读「运行日志」面板：支持按源切换（后端输出 / 桌面日志 / 安装日志 / Bot 日志）、实时增量跟随、关键词搜索、中英文错误与警告筛选、暂停、自动滚底、清屏及一键复制。
+- 全面重做首次安装向导、启动与连接台、桌面设置页，并用应用内弹窗与 Toast 替代系统原生关闭确认与初始登录密钥弹窗。
+
+## [0.1.0-beta.8](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.8)
+
+### Added
+
+- 新增退出时的优雅关闭过场动画，并清理同目录残留的 daemon 守护进程。
+
 ## [0.1.0-beta.7](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.1.0-beta.7)
 
 ### Added

@@ -6,7 +6,7 @@ directories:
 files:
   - main.cjs
   - preload.cjs
-  - loading.html
+  - dist-renderer/**/*
   - lib/**/*
   - assets/**/*
   - installer/bootstrap.cjs

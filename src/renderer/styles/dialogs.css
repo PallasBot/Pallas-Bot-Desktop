@@ -1,0 +1,112 @@
+dialog,
+.toast {
+  margin: auto;
+  border-radius: 16px;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 14px 52px #0002;
+  border: 1px solid var(--line);
+  animation: appear 200ms var(--ease);
+}
+
+dialog {
+  width: min(460px, 90vw);
+  padding: 26px;
+}
+
+dialog h2 {
+  font-size: 21px;
+}
+
+dialog::backdrop,
+.shutdown {
+  background: color-mix(in srgb, #101014 42%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.key {
+  display: block;
+  padding: 16px;
+  background: var(--tint);
+  border: 1px solid color-mix(in srgb, var(--primary) 36%, transparent);
+  color: var(--primary);
+  border-radius: 9px;
+  font-size: 17px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.toast {
+  position: fixed;
+  z-index: 4;
+  inset: auto 0 26px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: fit-content;
+  max-width: min(560px, 80vw);
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.inline-toast {
+  inset: 4px 0 auto;
+  height: 31px;
+  max-width: 300px;
+  font-size: 12px;
+  padding: 4px 12px;
+  box-shadow: none;
+}
+
+.inline-toast span {
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.shutdown {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  animation: appear 220ms var(--ease);
+}
+
+.shutdown .stack {
+  width: 300px;
+  text-align: center;
+}
+
+.shutdown h2,
+.shutdown .spread {
+  justify-content: center;
+}
+
+.orbit {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 88px;
+  height: 88px;
+  margin: 0 auto;
+}
+
+.orbit img {
+  width: 54px;
+  border-radius: 14px;
+}
+
+.orbit::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 2px solid var(--tint);
+  border-radius: 50%;
+  border-top-color: var(--primary);
+  animation: spin 1.2s linear infinite;
+}
