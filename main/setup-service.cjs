@@ -8,7 +8,7 @@ const { checkCancelled, createLogger, inspectExistingBackend, pathKey, pendingSy
 const { DEFAULT_CONSOLE_URL, buildHealthUrl, updateSettingsFile } = require("../lib/config.cjs");
 
 function createSetupService(context) {
-  const { state, api, electron, timers, process, fetch, checkSetupPort } = context;
+  const { state, api, electron, timers, process, fetch, checkSetupPort, detectRenderBrowser } = context;
   const { dialog, net, session } = electron;
 
   async function resolveRedirectTag(repo) {
@@ -83,7 +83,17 @@ function createSetupService(context) {
 
   function setupDirectoryInfo(dir) {
     const consolePort = existingConsolePort(dir);
-    return { backendDir: dir, reuseConfig: consolePort !== null, consolePort: consolePort ?? 8088 };
+    const renderBrowser = detectRenderBrowser({
+      platform: process.platform,
+      env: process.env,
+      playwrightDir: state.installLayout?.playwrightDir,
+    });
+    return {
+      backendDir: dir,
+      reuseConfig: consolePort !== null,
+      consolePort: consolePort ?? 8088,
+      renderBrowser,
+    };
   }
 
   function setupDirectoryInfoSafe(info) {
@@ -297,7 +307,15 @@ function createSetupService(context) {
       fs.writeFileSync(pendingPath, layout.backendDir);
       const dbChoiceWithToken = network?.githubToken ? { ...choice, githubToken: network.githubToken } : choice;
       const result = await runInstall({
-        layout, dbChoice: dbChoiceWithToken, overwriteConfig: Boolean(options.overwriteConfig), network, consolePort, signal, fetchImpl, log: logLine,
+        layout,
+        dbChoice: dbChoiceWithToken,
+        overwriteConfig: Boolean(options.overwriteConfig),
+        enableHtmlRender: options.enableHtmlRender,
+        network,
+        consolePort,
+        signal,
+        fetchImpl,
+        log: logLine,
         onStage(next) {
           stage = next;
           setSetup({ ...info, ...setupStatus("running", stage, info.reuseConfig) });

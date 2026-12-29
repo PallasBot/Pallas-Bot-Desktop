@@ -885,3 +885,191 @@ test("updateLocalBot refuses git repos and preserves user config/data on release
   fs.writeFileSync(path.join(gitRepo, "pyproject.toml"), 'version = "4.8.3"\n');
   await assert.rejects(() => bootstrap.updateLocalBot({ backendDir: gitRepo }), /Git 源码仓库/);
 });
+
+test("runInstall handles browser reuse, independent Chromium install, fallback, and opt-out", { skip: !canTar }, async (t) => {
+  const work = makeTemp(t, "install-render-");
+  const releaseArchive = createReleaseArchive(work);
+  const uvArchive = createUvArchive(work);
+  const fixture = await startFixtureServer(t, {
+    releaseArchive,
+    uvArchive,
+    releaseDigest: sha256File(releaseArchive),
+    uvDigest: sha256File(uvArchive),
+  });
+  const { readTomlEnv } = require("../lib/render-browser.cjs");
+
+  // 1. Reuses system Edge with zero download
+  const home1 = makeTemp(t, "home-edge-");
+  const stages1 = [];
+  let installCalled = 0;
+  const res1 = await bootstrap.runInstall(
+    installOptions(home1, fixture.base, {
+      onStage: (s) => stages1.push(s),
+      detectBrowser: () => ({
+        available: true,
+        source: "edge",
+        label: "Microsoft Edge",
+        executablePath: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      }),
+      installBrowser: async () => { installCalled += 1; },
+    }),
+  );
+  assert.equal(installCalled, 0);
+  assert.ok(!stages1.includes("browser"));
+  const env1 = readTomlEnv(fs.readFileSync(path.join(res1.backendDir, "config", "pallas.toml"), "utf8"));
+  assert.equal(env1.PALLAS_HELP_RENDERER, "html");
+  assert.equal(env1.RENDER_PLAYWRIGHT__EXECUTABLE_PATH, "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe");
+  assert.equal(env1.RENDER_PLAYWRIGHT__SKIP_BROWSER_INSTALL, "true");
+
+  // 2. Downloads independent Chromium when no browser found
+  const home2 = makeTemp(t, "home-dl-");
+  const stages2 = [];
+  const res2 = await bootstrap.runInstall(
+    installOptions(home2, fixture.base, {
+      onStage: (s) => stages2.push(s),
+      detectBrowser: () => ({ available: false, source: "none", label: "独立 Chromium" }),
+      installBrowser: async ({ playwrightDir }) => ({
+        storagePath: playwrightDir,
+        executablePath: path.join(playwrightDir, "chrome"),
+      }),
+    }),
+  );
+  assert.ok(stages2.includes("browser"));
+  const env2 = readTomlEnv(fs.readFileSync(path.join(res2.backendDir, "config", "pallas.toml"), "utf8"));
+  assert.equal(env2.PALLAS_HELP_RENDERER, "html");
+  assert.equal(env2.RENDER_STORAGE_PATH, path.join(home2, ".local", "share", "PallasBot", "playwright"));
+  assert.equal(env2.RENDER_PLAYWRIGHT__EXECUTABLE_PATH, undefined);
+
+  // 3. Soft-falls back to Pillow when Chromium download fails
+  const home3 = makeTemp(t, "home-fb-");
+  const res3 = await bootstrap.runInstall(
+    installOptions(home3, fixture.base, {
+      detectBrowser: () => ({ available: false, source: "none", label: "独立 Chromium" }),
+      installBrowser: async () => { throw new Error("download failed"); },
+    }),
+  );
+  assert.equal(res3.renderBrowser.fallback, true);
+  const env3 = readTomlEnv(fs.readFileSync(path.join(res3.backendDir, "config", "pallas.toml"), "utf8"));
+  assert.equal(env3.PALLAS_HELP_RENDERER, "pillow");
+  assert.equal(env3.RENDER_PLAYWRIGHT__SKIP_BROWSER_INSTALL, "true");
+
+  // 4. Opt-out writes Pillow without touching browser detection/install
+  const home4 = makeTemp(t, "home-optout-");
+  let detectedCalled = 0;
+  const res4 = await bootstrap.runInstall(
+    installOptions(home4, fixture.base, {
+      enableHtmlRender: false,
+      detectBrowser: () => { detectedCalled += 1; return { available: false }; },
+    }),
+  );
+  assert.equal(detectedCalled, 0);
+  const env4 = readTomlEnv(fs.readFileSync(path.join(res4.backendDir, "config", "pallas.toml"), "utf8"));
+  assert.equal(env4.PALLAS_HELP_RENDERER, "pillow");
+});
+
+test("downloadDesktopUpdate enforces SHA-256 verification via digest or SHA256SUMS.txt", async (t) => {
+  const dir = makeTemp(t, "desktop-update-");
+  const payload = Buffer.from("fake-installer-binary-content");
+  const digest = crypto.createHash("sha256").update(payload).digest("hex");
+  const makeStream = (buf) => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ "content-length": String(buf.length) }),
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(buf);
+        controller.close();
+      },
+    }),
+    text: async () => buf.toString("utf8"),
+  });
+
+  // 1. Verified via asset digest
+  const res1 = await bootstrap.downloadDesktopUpdate({
+    destDir: dir,
+    update: {
+      tag: "v0.3.0",
+      version: "0.3.0",
+      asset: {
+        name: "Pallas-Bot-Setup-0.3.0-x64.exe",
+        url: "http://127.0.0.1:9999/Pallas-Bot-Setup-0.3.0-x64.exe",
+        sha256: digest,
+        checksumsUrl: "",
+        installMode: "nsis",
+      },
+    },
+    fetchImpl: async () => makeStream(payload),
+  });
+  assert.equal(fs.readFileSync(res1.filePath).equals(payload), true);
+
+  // 2. Verified via SHA256SUMS.txt when digest missing
+  const res2 = await bootstrap.downloadDesktopUpdate({
+    destDir: dir,
+    update: {
+      tag: "v0.3.0",
+      version: "0.3.0",
+      asset: {
+        name: "Pallas-Bot-Portable-0.3.0-x64.exe",
+        url: "http://127.0.0.1:9999/Pallas-Bot-Portable-0.3.0-x64.exe",
+        sha256: "",
+        checksumsUrl: "http://127.0.0.1:9999/SHA256SUMS.txt",
+        installMode: "portable",
+      },
+    },
+    fetchImpl: async (url) => {
+      if (url.endsWith("SHA256SUMS.txt")) {
+        return makeStream(Buffer.from(`${digest}  Pallas-Bot-Portable-0.3.0-x64.exe\n`));
+      }
+      return makeStream(payload);
+    },
+  });
+  assert.equal(res2.sha256, digest);
+
+  // 3. Rejects missing checksum, digest mismatch, untrusted host, and path traversal
+  await assert.rejects(
+    () => bootstrap.downloadDesktopUpdate({
+      destDir: dir,
+      update: {
+        tag: "v0.3.0",
+        asset: { name: "Pallas-Bot-Setup-0.3.0-x64.exe", url: "http://127.0.0.1:9999/a.exe", sha256: "", checksumsUrl: "" },
+      },
+      fetchImpl: async () => makeStream(payload),
+    }),
+    /SHA-256/,
+  );
+  await assert.rejects(
+    () => bootstrap.downloadDesktopUpdate({
+      destDir: dir,
+      update: {
+        tag: "v0.3.0",
+        asset: { name: "bad.exe", url: "http://127.0.0.1:9999/bad.exe", sha256: "0".repeat(64) },
+      },
+      fetchImpl: async () => makeStream(payload),
+    }),
+    /SHA-256 校验失败/,
+  );
+  assert.equal(fs.existsSync(path.join(dir, "bad.exe")), false);
+
+  await assert.rejects(
+    () => bootstrap.downloadDesktopUpdate({
+      destDir: dir,
+      update: {
+        tag: "v0.3.0",
+        asset: { name: "../evil.exe", url: "http://127.0.0.1:9999/evil.exe", sha256: digest },
+      },
+      fetchImpl: async () => makeStream(payload),
+    }),
+    /无效的安装包文件名/,
+  );
+  await assert.rejects(
+    () => bootstrap.downloadDesktopUpdate({
+      destDir: dir,
+      update: {
+        tag: "v0.3.0",
+        asset: { name: "evil.exe", url: "https://evil.example/evil.exe", sha256: digest },
+      },
+      fetchImpl: async () => makeStream(payload),
+    }),
+    /不受信任/,
+  );
+});

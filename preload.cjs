@@ -39,6 +39,7 @@ if (process.isMainFrame && location.protocol === "file:" && location.pathname.en
   host.openExternal = (url) => ipcRenderer.invoke("desktop:open-external", url);
   host.refreshReleaseInfo = () => ipcRenderer.invoke("desktop:refresh-release-info");
   host.updateComponent = (target) => ipcRenderer.invoke("desktop:update-component", target);
+  host.configureRenderBrowser = (action) => ipcRenderer.invoke("desktop:configure-render-browser", action);
   host.windowMinimize = () => ipcRenderer.invoke("desktop:window-minimize");
   host.windowToggleMaximize = () => ipcRenderer.invoke("desktop:window-toggle-maximize");
   host.windowClose = () => ipcRenderer.invoke("desktop:window-close");

@@ -108,6 +108,7 @@ function createIpc(context) {
       if (!trustedShell(event)) return { ok: false };
       state.latestReleaseInfo = null;
       api.prefetchLatestReleaseInfo();
+      void api.refreshDesktopUpdateInfo();
       return { ok: true };
     });
     ipcMain.handle("desktop:update-component", async (event, target) => {
@@ -115,6 +116,12 @@ function createIpc(context) {
         return { ok: false, error: "无法从此页面执行更新。" };
       }
       return api.updateComponent(target);
+    });
+    ipcMain.handle("desktop:configure-render-browser", async (event, input) => {
+      if (!trustedShell(event)) {
+        return { ok: false, error: "无法从此页面修改渲染浏览器设置。" };
+      }
+      return api.configureRenderBrowser(input);
     });
     ipcMain.handle("desktop:select-backend-dir", () => api.chooseBackendDir());
     ipcMain.handle("desktop:set-console-url", async (event, rawUrl) => {

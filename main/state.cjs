@@ -56,6 +56,7 @@ function createState() {
     latestReleaseInfo: null,
     releaseInfoFetching: false,
     componentUpdate: null,
+    desktopUpdateLaunching: false,
     announcedInitialKeyPath: "",
     closePromptOpen: false,
     startup: null,

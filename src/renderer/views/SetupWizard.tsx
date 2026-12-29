@@ -1,26 +1,36 @@
 import { useState } from "react";
-import { Check, Download, FolderOpen, LoaderCircle, Play, X } from "lucide-react";
+import { Check, Download, FolderOpen, Image, LoaderCircle, Play, X } from "lucide-react";
 import { AdvancedOptions, usePortCheck } from "../components/AdvancedOptions";
 import { DatabaseOptions } from "../components/DatabaseOptions";
 import { ChooseBackend, ConnectCard, ErrorBanner } from "../components/Connection";
 import { Button, ProgressBar } from "../components/ui";
 import { host, useDesktop } from "../desktop";
-import type { SetupChoice, SetupState } from "../types/desktop";
+import type { RenderBrowserDetection, SetupChoice, SetupState } from "../types/desktop";
 import { Diagnostics } from "./HomeView";
 
-const steps = [
+const baseSteps = [
   ["connection", "检查连接"],
   ["backend", "准备 Bot"],
   ["uv", "准备工具"],
   ["dependencies", "安装依赖"],
   ["configure", "保存配置"],
-];
+] as const;
 
-function Steps({ setup }: { setup: SetupState }) {
-  const current = steps.findIndex(([value]) => value === setup.step);
+const stepsWithBrowser = [
+  ["connection", "检查连接"],
+  ["backend", "准备 Bot"],
+  ["uv", "准备工具"],
+  ["dependencies", "安装依赖"],
+  ["browser", "准备浏览器"],
+  ["configure", "保存配置"],
+] as const;
+
+function Steps({ setup, showBrowserStep }: { setup: SetupState; showBrowserStep: boolean }) {
+  const list = showBrowserStep || setup.step === "browser" ? stepsWithBrowser : baseSteps;
+  const current = list.findIndex(([value]) => value === setup.step);
   return (
     <ol className="steps" aria-label="首次设置进度">
-      {steps.map(([value, label], index) => (
+      {list.map(([value, label], index) => (
         <li
           key={value}
           className={index < current ? "done" : ""}
@@ -78,6 +88,7 @@ function readChoice(form: HTMLFormElement, backendDir?: string): SetupChoice {
     backendDir,
     ...database,
     overwriteDbConfig: data.has("overwrite"),
+    enableHtmlRender: data.has("enableHtmlRender"),
     superusers: field("superusers"),
     consolePort: field("consolePort"),
     network: {
@@ -104,7 +115,57 @@ function ReleasePreview() {
   );
 }
 
-function InstallForm({ setup }: { setup: SetupState }) {
+function RenderComponentOption({
+  enabled,
+  checked,
+  disabled,
+  browser,
+  onChange,
+}: {
+  enabled: boolean;
+  checked: boolean;
+  disabled: boolean;
+  browser?: RenderBrowserDetection;
+  onChange: (checked: boolean) => void;
+}) {
+  const detail = !checked
+    ? "将使用轻量 Pillow 渲染，不下载浏览器，后续可在桌面设置或 WebUI 随时切换。"
+    : browser?.available
+      ? `已检测到本机 ${browser.label}，将直接复用，无需额外下载。`
+      : "未检测到可用浏览器，准备时将自动下载独立 Chromium（约 150 MB）；下载失败会自动回退 Pillow。";
+  return (
+    <fieldset className="stack" hidden={!enabled} disabled={!enabled}>
+      <legend>可选组件</legend>
+      <label className="choice">
+        <input
+          type="checkbox"
+          name="enableHtmlRender"
+          checked={checked}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+        <Image size={20} />
+        <span>
+          <strong>
+            高清 HTML 出图（帮助菜单与插件出图）
+            <em>推荐</em>
+          </strong>
+          <small>{detail}</small>
+        </span>
+      </label>
+    </fieldset>
+  );
+}
+
+function InstallForm({
+  setup,
+  enableHtmlRender,
+  onToggleHtmlRender,
+}: {
+  setup: SetupState;
+  enableHtmlRender: boolean;
+  onToggleHtmlRender: (checked: boolean) => void;
+}) {
   const { locked, run } = useDesktop();
   const [overwriteDir, setOverwriteDir] = useState("");
   const [draft, setDraft] = useState({ dir: setup.backendDir, port: String(setup.consolePort ?? 8088) });
@@ -139,6 +200,13 @@ function InstallForm({ setup }: { setup: SetupState }) {
         <ReleasePreview />
       )}
       <DatabaseOptions enabled={!readOnly} />
+      <RenderComponentOption
+        enabled={!readOnly}
+        checked={enableHtmlRender}
+        disabled={locked}
+        browser={setup.renderBrowser}
+        onChange={onToggleHtmlRender}
+      />
       <AdvancedOptions
         port={port}
         readOnly={readOnly}
@@ -189,7 +257,9 @@ function ExistingBackend() {
 
 export function SetupWizard({ setup }: { setup: SetupState }) {
   const [existing, setExisting] = useState(false);
+  const [enableHtmlRender, setEnableHtmlRender] = useState(true);
   const running = setup.phase === "running";
+  const willDownloadBrowser = enableHtmlRender && setup.renderBrowser?.available === false;
   return (
     <div className="page">
       <div className="spread">
@@ -207,9 +277,13 @@ export function SetupWizard({ setup }: { setup: SetupState }) {
       </div>
       <ErrorBanner message={setup.error} />
       <section className="card stack" hidden={existing && !running}>
-        <Steps setup={setup} />
+        <Steps setup={setup} showBrowserStep={willDownloadBrowser} />
         {running && <Installing setup={setup} />}
-        <InstallForm setup={setup} />
+        <InstallForm
+          setup={setup}
+          enableHtmlRender={enableHtmlRender}
+          onToggleHtmlRender={setEnableHtmlRender}
+        />
       </section>
       {existing && !running && <ExistingBackend />}
       <Diagnostics />

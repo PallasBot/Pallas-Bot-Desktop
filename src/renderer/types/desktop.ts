@@ -1,18 +1,48 @@
 export type Theme = "system" | "light" | "dark";
 export type View = "home" | "console" | "logs" | "settings";
-export type ComponentName = "bot" | "webui";
+export type ComponentName = "desktop" | "bot" | "webui";
+export type UpdateTarget = ComponentName | "browser";
+export type DesktopInstallMode = "nsis" | "portable" | "none";
 export type CloseAction = "tray" | "quit" | "cancel";
 export type Engine = "sqlite" | "postgresql" | "mongodb";
 export type PortState = "free" | "occupied" | "pallas";
 
+export interface RenderBrowserDetection {
+  available: boolean;
+  source: "playwright" | "playwright-cache" | "edge" | "chrome" | "chromium" | "none";
+  label: string;
+  executablePath: string;
+  storagePath: string;
+}
+
+export interface RenderStatus {
+  renderer: "html" | "pillow";
+  configuredSource: "executable" | "storage" | "pillow" | "auto";
+  configuredExecutablePath: string;
+  configuredExecutableValid: boolean;
+  configuredStoragePath: string;
+  configuredStorageValid: boolean;
+  ready: boolean;
+  detected: RenderBrowserDetection;
+}
+
+export interface DesktopUpdateAsset {
+  name: string;
+  url: string;
+  sha256: string;
+  checksumsUrl: string;
+  installMode: "nsis" | "portable";
+}
+
 export interface SetupState {
   phase: "offer" | "running" | "error";
-  step?: "connection" | "backend" | "uv" | "dependencies" | "configure";
+  step?: "connection" | "backend" | "uv" | "dependencies" | "browser" | "configure";
   stage?: string;
   progress?: { percent?: number; detail?: string };
   backendDir?: string;
   consolePort?: number;
   reuseConfig?: boolean;
+  renderBrowser?: RenderBrowserDetection;
   error?: string;
 }
 
@@ -30,6 +60,7 @@ export interface SetupChoice extends Partial<DatabaseFields> {
   consolePort: string;
   backendDir?: string;
   overwriteDbConfig: boolean;
+  enableHtmlRender: boolean;
   network: {
     mirrorPreset: string;
     pypiIndex: string;
@@ -47,7 +78,7 @@ export interface DesktopSettings {
   theme: Theme;
 }
 
-type Versions = Record<ComponentName, string>;
+type Versions = Record<"bot" | "webui", string>;
 
 export type StartupPhase = "checking" | "detecting" | "restarting" | "starting" | "waiting" | "frontend" | "loading";
 export interface StartupStatus {
@@ -82,15 +113,23 @@ export interface DesktopStatus extends DesktopSettings {
   canResetToSetup: boolean;
   setup?: SetupState;
   componentUpdate: {
-    target: ComponentName;
+    target: UpdateTarget;
     running: boolean;
     percent: number | null;
     detail: string;
     error: string;
   } | null;
-  availableUpdate: { hasUpdate: boolean; tag: string; url: string } | null;
+  availableUpdate: {
+    hasUpdate: boolean;
+    version?: string;
+    tag: string;
+    url: string;
+    asset?: DesktopUpdateAsset | null;
+  } | null;
+  desktopInstallMode: DesktopInstallMode;
   latestReleaseInfo: Versions | null;
   localVersions: (Versions & { isGitRepo: boolean }) | null;
+  renderStatus?: RenderStatus | null;
   releaseInfoFetching: boolean;
   initialLoginKey: { key: string; filePath: string } | null;
   closePromptOpen: boolean;
@@ -133,6 +172,7 @@ export interface PallasDesktopHost {
   openExternal: (url: string) => Promise<Result>;
   refreshReleaseInfo: Command;
   updateComponent: (target: ComponentName) => Promise<Result>;
+  configureRenderBrowser: (action: "reuse" | "install" | "pillow") => Promise<Result & { detail?: string }>;
   windowMinimize: Command;
   windowToggleMaximize: Command;
   windowClose: Command;

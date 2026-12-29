@@ -67,7 +67,10 @@ function createTrayMenu(context) {
     const initialKey = api.readInitialLoginKey();
     const contextMenu = Menu.buildFromTemplate([
       ...(update?.hasUpdate ? [
-        { label: `发现新版本 ${update.tag}（前往下载）`, click: () => api.openExternalUrl(update.url) },
+        {
+          label: update.asset ? `发现新版本 ${update.tag}（前往更新）` : `发现新版本 ${update.tag}（前往下载）`,
+          click: () => (update.asset ? openDesktopSettingsView() : api.openExternalUrl(update.url)),
+        },
         { type: "separator" },
       ] : []),
       { label: "显示 Pallas-Bot", click: showConsoleOrHome },

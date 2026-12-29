@@ -5,7 +5,6 @@ const path = require("node:path");
 const { installedWindows } = require("./lib/first-run.cjs");
 const { resolveLayout } = require("./installer/bootstrap.cjs");
 const { resolveConfig } = require("./lib/config.cjs");
-const { checkForDesktopUpdate } = require("./lib/updater.cjs");
 const { pathToFileURL } = require("node:url");
 const { createState, TimerRegistry } = require("./main/state.cjs");
 const { createStatus } = require("./main/status.cjs");
@@ -33,6 +32,8 @@ function createDesktopApp(deps = {}) {
     fetch: deps.fetch ?? globalThis.fetch,
     checkSetupPort: deps.checkSetupPort ?? require("./lib/first-run.cjs").checkSetupPort,
     detect: deps.detect ?? require("./lib/detect.cjs"),
+    detectRenderBrowser: deps.detectRenderBrowser ?? require("./lib/render-browser.cjs").detectRenderBrowser,
+    spawnInstaller: deps.spawnInstaller ?? null,
     consoleSuspendDelayMs: deps.consoleSuspendDelayMs ?? 45000,
   };
   Object.assign(api, createStatus(context));
@@ -105,12 +106,7 @@ function createDesktopApp(deps = {}) {
         }
       }, 75000);
     } else {
-      void checkForDesktopUpdate({ currentVersion: app.getVersion() }).then((update) => {
-        if (!update.hasUpdate) return;
-        state.availableUpdate = update;
-        api.sendStatus();
-        log(`desktop update available: ${update.tag}`);
-      });
+      void api.refreshDesktopUpdateInfo();
     }
   }
 
@@ -121,7 +117,7 @@ function createDesktopApp(deps = {}) {
     } else {
       app.on("second-instance", () => api.showMainWindow());
       app.on("before-quit", (event) => {
-        if (state.setupTask) {
+        if (state.setupTask || (state.componentUpdate?.running && !state.desktopUpdateLaunching)) {
           event.preventDefault();
           state.quitting = false;
           return;
@@ -133,7 +129,7 @@ function createDesktopApp(deps = {}) {
         timers.clearAll();
         api.destroyTray();
         api.disposeConsoleView();
-        const hasLocalToStop = Boolean(state.backend?.isRunning() || (state.config?.backendCwd && api.isLocalConsoleUrl() && (state.consoleReady || api.hasLocalBackendPidFiles())));
+        const hasLocalToStop = !state.desktopUpdateLaunching && Boolean(state.backend?.isRunning() || (state.config?.backendCwd && api.isLocalConsoleUrl() && (state.consoleReady || api.hasLocalBackendPidFiles())));
         if (state.shutdownComplete || (!state.shutdownInProgress && !hasLocalToStop)) return;
         event.preventDefault();
         if (state.shutdownInProgress) return;

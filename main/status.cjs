@@ -3,10 +3,18 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { isPallasBotDir } = require("../lib/detect.cjs");
+const { readBackendRenderStatus } = require("../lib/render-browser.cjs");
 
 function createStatus(context) {
-  const { state, api, timers, electron, process, LOADING_URL } = context;
+  const { state, api, timers, electron, process, LOADING_URL, detectRenderBrowser } = context;
   const { app } = electron;
+
+  function desktopInstallMode() {
+    if (process.platform !== "win32") return "none";
+    if (state.installLayout) return "nsis";
+    if (app?.isPackaged && process.env?.PORTABLE_EXECUTABLE_FILE) return "portable";
+    return "none";
+  }
 
   let cache;
   let broadcastTimer = null;
@@ -21,7 +29,18 @@ function createStatus(context) {
     const dir = state.config?.backendCwd || state.installLayout?.backendDir || "";
     const now = Date.now();
     if (!cache || cache.dir !== dir || now >= cache.expiresAt) {
-      cache = { dir, expiresAt: now + 5000, versions: readLocalComponentVersions(), logs: findBackendLogsDir() };
+      cache = {
+        dir,
+        expiresAt: now + 5000,
+        versions: readLocalComponentVersions(),
+        logs: findBackendLogsDir(),
+        renderStatus: readBackendRenderStatus(dir, {
+          platform: process.platform,
+          env: process.env,
+          playwrightDir: state.installLayout?.playwrightDir,
+          detectBrowser: typeof detectRenderBrowser === "function" ? detectRenderBrowser : undefined,
+        }),
+      };
     }
     return cache;
   }
@@ -43,7 +62,8 @@ function createStatus(context) {
       const fields = JSON.stringify([
         status.backend.managed, status.backend.running, status.backendDir, status.consoleReady,
         status.autoStartBackend, status.closeToTray, status.autoLaunch, status.availableUpdate?.tag,
-        status.canResetToSetup, status.componentUpdate?.running, backendLogsDir(), status.consoleUrl,
+        status.availableUpdate?.asset?.name, status.canResetToSetup, status.componentUpdate?.running,
+        backendLogsDir(), status.consoleUrl,
       ]);
       if (state.trayMenuDirty || fields !== lastTrayFields) {
         lastTrayFields = fields;
@@ -117,8 +137,10 @@ function createStatus(context) {
       theme: state.config?.theme ?? "system",
       canAutoLaunch: api.canAutoLaunch(),
       availableUpdate: state.availableUpdate,
+      desktopInstallMode: desktopInstallMode(),
       latestReleaseInfo: state.latestReleaseInfo,
       localVersions: localStatus().versions,
+      renderStatus: localStatus().renderStatus,
       componentUpdate: state.componentUpdate,
       hasBackendLogs: Boolean(backendLogsDir()),
       canResetToSetup: Boolean(state.installLayout && !state.setupTask && !state.setup),
@@ -143,6 +165,7 @@ function createStatus(context) {
   }
 
   return {
+    desktopInstallMode,
     invalidateStatusCache,
     sendStatus,
     buildStatus,

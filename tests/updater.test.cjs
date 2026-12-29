@@ -6,6 +6,9 @@ const { setTimeout: wait } = require("node:timers/promises");
 const {
   parseSemver,
   compareSemver,
+  isTrustedDownloadUrl,
+  parseSha256Sums,
+  matchDesktopAsset,
   selectLatestRelease,
   checkForDesktopUpdate,
 } = require("../lib/updater.cjs");
@@ -130,4 +133,56 @@ test("aborts a timed-out release request and silently ignores it", async () => {
   });
   assert.deepEqual(result, { hasUpdate: false });
   assert.equal(requestSignal.reason?.name, "TimeoutError");
+});
+
+test("matches Windows setup and portable assets with trusted URLs and SHA256SUMS parsing", () => {
+  const hashA = "a".repeat(64);
+  const hashB = "b".repeat(64);
+  const rel = release("v0.3.0", {
+    assets: [
+      {
+        name: "Pallas-Bot-Setup-0.3.0-x64.exe",
+        browser_download_url: "https://github.com/PallasBot/Pallas-Bot-Desktop/releases/download/v0.3.0/Pallas-Bot-Setup-0.3.0-x64.exe",
+        digest: `sha256:${hashA}`,
+      },
+      {
+        name: "Pallas-Bot-Portable-0.3.0-x64.exe",
+        browser_download_url: "https://github.com/PallasBot/Pallas-Bot-Desktop/releases/download/v0.3.0/Pallas-Bot-Portable-0.3.0-x64.exe",
+      },
+      {
+        name: "SHA256SUMS.txt",
+        browser_download_url: "https://github.com/PallasBot/Pallas-Bot-Desktop/releases/download/v0.3.0/SHA256SUMS.txt",
+      },
+    ],
+  });
+
+  const nsis = selectLatestRelease([rel], "0.2.0", { platform: "win32", arch: "x64", installMode: "nsis" });
+  assert.equal(nsis.asset.name, "Pallas-Bot-Setup-0.3.0-x64.exe");
+  assert.equal(nsis.asset.sha256, hashA);
+  assert.equal(nsis.asset.installMode, "nsis");
+
+  const portable = matchDesktopAsset(rel, { platform: "win32", arch: "x64", installMode: "portable" });
+  assert.equal(portable.name, "Pallas-Bot-Portable-0.3.0-x64.exe");
+  assert.equal(portable.sha256, "");
+  assert.ok(portable.checksumsUrl.endsWith("/SHA256SUMS.txt"));
+
+  assert.equal(matchDesktopAsset(rel, { platform: "linux", arch: "x64", installMode: "nsis" }), null);
+
+  const untrusted = release("v0.3.0", {
+    assets: [
+      {
+        name: "Pallas-Bot-Setup-0.3.0-x64.exe",
+        browser_download_url: "https://evil.example/Pallas-Bot-Setup-0.3.0-x64.exe",
+        digest: `sha256:${hashA}`,
+      },
+    ],
+  });
+  assert.equal(matchDesktopAsset(untrusted, { platform: "win32", arch: "x64", installMode: "nsis" }), null);
+  assert.equal(isTrustedDownloadUrl("https://objects.githubusercontent.com/file.exe"), true);
+  assert.equal(isTrustedDownloadUrl("http://evil.example/file.exe"), false);
+
+  const sumsText = `${hashA}  Pallas-Bot-Setup-0.3.0-x64.exe\r\n${hashB} *release\\Pallas-Bot-Portable-0.3.0-x64.exe\r\n`;
+  assert.equal(parseSha256Sums(sumsText, "Pallas-Bot-Setup-0.3.0-x64.exe"), hashA);
+  assert.equal(parseSha256Sums(sumsText, "Pallas-Bot-Portable-0.3.0-x64.exe"), hashB);
+  assert.equal(parseSha256Sums(sumsText, "other.exe"), "");
 });

@@ -5,6 +5,7 @@ import {
   FileText,
   FolderOpen,
   Folders,
+  Image,
   Palette,
   Power,
   RefreshCw,
@@ -15,7 +16,6 @@ import { ReturnConsole } from "../components/Connection";
 import { themes } from "../components/TitleBar";
 import { Button, ProgressBar, Switch } from "../components/ui";
 import { host, useDesktop } from "../desktop";
-import type { ComponentName } from "../types/desktop";
 
 function Appearance() {
   const { status, save } = useDesktop();
@@ -101,7 +101,50 @@ function General() {
   );
 }
 
-function VersionRow({ target }: { target: ComponentName }) {
+function DesktopVersionRow() {
+  const { status, run, locked } = useDesktop();
+  const update = status.availableUpdate;
+  const current = `v${status.appVersion}`;
+  const latest = update?.hasUpdate ? update.tag : current;
+  const canInAppUpdate = Boolean(update?.hasUpdate && update.asset);
+  return (
+    <div className="row">
+      <div>
+        <strong>Pallas-Bot 桌面端</strong>
+        <small>
+          当前 {current} · 最新 {latest}
+          {update?.hasUpdate
+            ? canInAppUpdate
+              ? status.desktopInstallMode === "portable"
+                ? " · 支持应用内下载校验便携版"
+                : " · 支持应用内下载校验并覆盖安装"
+              : " · 请前往发布页手动下载"
+            : " · 已是最新"}
+        </small>
+      </div>
+      {canInAppUpdate ? (
+        <Button
+          variant="primary"
+          disabled={locked}
+          icon={Download}
+          onClick={() => run(() => host.updateComponent("desktop"))}
+        >
+          更新桌面端
+        </Button>
+      ) : update?.hasUpdate ? (
+        <Button icon={ArrowUpRight} onClick={() => run(() => host.openExternal(update.url))}>
+          前往下载
+        </Button>
+      ) : (
+        <Button disabled icon={Download}>
+          已是最新
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function VersionRow({ target }: { target: "bot" | "webui" }) {
   const { status, run, locked } = useDesktop();
   const { localVersions, latestReleaseInfo, backendDir } = status;
   const bot = target === "bot";
@@ -150,13 +193,98 @@ function Updates() {
           {status.releaseInfoFetching ? "正在检查…" : "检查版本"}
         </Button>
       </div>
-      <p>更新保留已有配置与数据。更新 Bot 时会停止本地后端。</p>
+      <p>更新保留已有配置与数据。更新桌面端或 Bot 时会先停止本地后端。</p>
+      <DesktopVersionRow />
       <VersionRow target="bot" />
       <VersionRow target="webui" />
-      {update?.running && <ProgressBar value={update.percent} detail={update.detail} />}
-      {update && !update.running && (
+      {update?.running && update.target !== "browser" && <ProgressBar value={update.percent} detail={update.detail} />}
+      {update && !update.running && update.target !== "browser" && (
         <div className={update.error ? "banner error" : "banner success"} role="status">
           {update.error ? `更新失败：${update.error}` : update.detail}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RenderBrowserSection() {
+  const { status, locked, run } = useDesktop();
+  const render = status.renderStatus;
+  const update = status.componentUpdate;
+  const browserTask = update?.target === "browser" ? update : null;
+  const hasBackend = Boolean(status.backendDir && status.localVersions);
+  const detected = render?.detected;
+
+  const summary = !render
+    ? "尚未检测渲染环境"
+    : render.renderer === "pillow"
+      ? "当前为 Pillow 轻量渲染（无需浏览器）"
+      : render.configuredSource === "executable"
+        ? render.configuredExecutableValid
+          ? `当前为 HTML 高清出图 · 复用本机浏览器（${render.configuredExecutablePath}）`
+          : `当前为 HTML 高清出图 · 已配置的浏览器路径失效，建议重新复用或安装`
+        : render.configuredSource === "storage"
+          ? render.configuredStorageValid
+            ? `当前为 HTML 高清出图 · 使用独立 Chromium（${render.configuredStoragePath}）`
+            : "当前为 HTML 高清出图 · 独立 Chromium 尚未就绪"
+          : render.ready
+            ? "当前为 HTML 高清出图 · 本机 Playwright 浏览器已就绪"
+            : "当前为 HTML 高清出图 · 尚未配置复用浏览器（首次出图将尝试在线下载）";
+
+  return (
+    <section className="card stack">
+      <h2>
+        <Image />
+        帮助菜单与高清出图
+      </h2>
+      <p>{summary}</p>
+      <small>
+        {detected?.available
+          ? `本机检测到可用浏览器：${detected.label}（可直接复用，无需下载）。修改后需重启后端生效。`
+          : "本机未检测到 Edge / Chrome / Playwright 浏览器，可点击下方按钮下载独立 Chromium，或改用轻量 Pillow。"}
+      </small>
+      <div className="actions">
+        {detected?.available && (
+          <Button
+            variant={render?.renderer === "html" && !render.ready ? "primary" : undefined}
+            disabled={!hasBackend || locked}
+            onClick={() =>
+              run(
+                () => host.configureRenderBrowser("reuse"),
+                "",
+                `已配置复用 ${detected.label}，重启后端后生效`,
+              )
+            }
+          >
+            复用本机 {detected.label}
+          </Button>
+        )}
+        <Button
+          disabled={!hasBackend || locked}
+          icon={Download}
+          onClick={() => run(() => host.configureRenderBrowser("install"))}
+        >
+          安装独立 Chromium
+        </Button>
+        {render?.renderer !== "pillow" && (
+          <Button
+            disabled={!hasBackend || locked}
+            onClick={() =>
+              run(
+                () => host.configureRenderBrowser("pillow"),
+                "",
+                "已切换为 Pillow 轻量渲染，重启后端后生效",
+              )
+            }
+          >
+            切换为 Pillow
+          </Button>
+        )}
+      </div>
+      {browserTask?.running && <ProgressBar value={browserTask.percent} detail={browserTask.detail} />}
+      {browserTask && !browserTask.running && (
+        <div className={browserTask.error ? "banner error" : "banner success"} role="status">
+          {browserTask.error ? `准备失败：${browserTask.error}` : browserTask.detail}
         </div>
       )}
     </section>
@@ -200,7 +328,7 @@ function Directories() {
 }
 
 export function SettingsView() {
-  const { status, run } = useDesktop();
+  const { status, locked, run } = useDesktop();
   const update = status.availableUpdate;
   return (
     <div className="page">
@@ -212,14 +340,25 @@ export function SettingsView() {
         <div className="banner">
           <Download size={18} />
           <span>发现桌面端新版本 {update.tag}</span>
+          {update.asset && (
+            <Button
+              variant="primary"
+              disabled={locked}
+              icon={Download}
+              onClick={() => run(() => host.updateComponent("desktop"))}
+            >
+              立即更新
+            </Button>
+          )}
           <Button icon={ArrowUpRight} onClick={() => run(() => host.openExternal(update.url))}>
-            前往下载
+            {update.asset ? "发布页" : "前往下载"}
           </Button>
         </div>
       )}
       <Appearance />
       <General />
       <Updates />
+      <RenderBrowserSection />
       <Directories />
     </div>
   );

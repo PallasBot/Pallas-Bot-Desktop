@@ -1,19 +1,34 @@
 "use strict";
 
-const { execFile } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { existingConsolePort } = require("../lib/first-run.cjs");
-const { createLogger, findUvBinary, pathKey, updateLocalBot, updateLocalWebui } = require("../installer/bootstrap.cjs");
+const {
+  buildNetworkEnv,
+  createLogger,
+  downloadDesktopUpdate,
+  findUvBinary,
+  pathKey,
+  runProcess,
+  updateLocalBot,
+  updateLocalWebui,
+} = require("../installer/bootstrap.cjs");
 const { updateSettingsFile } = require("../lib/config.cjs");
 const { createBackendManager } = require("../lib/backend.cjs");
+const {
+  applyRenderConfigToBackend,
+  defaultPlaywrightDir,
+  installPlaywrightChromium,
+} = require("../lib/render-browser.cjs");
+const { checkForDesktopUpdate } = require("../lib/updater.cjs");
 const { safeStartupLine } = require("../lib/startup-preview.cjs");
 const { defaultBackendLaunch, isPallasBotDir } = require("../lib/detect.cjs");
 
 function createBackendService(context) {
-  const { state, api, electron, timers, process, fetch, checkSetupPort, detect } = context;
-  const { app, dialog } = electron;
+  const { state, api, electron, timers, process, fetch, checkSetupPort, detect, detectRenderBrowser, spawnInstaller } = context;
+  const { app, dialog, shell } = electron;
 
   function beginStartup(mode = "connection", phase = "checking") {
     state.startup = { mode, phase, startedAt: Date.now(), endedAt: null, failedAt: null };
@@ -514,7 +529,262 @@ function createBackendService(context) {
     return { ok: true, backendDir: dir, detection: state.detection?.source ?? null };
   }
 
+  async function refreshDesktopUpdateInfo() {
+    if (state.config?.smokeTest) return { hasUpdate: false };
+    try {
+      const fetchImpl = await api.setupFetch(null, "");
+      const update = await checkForDesktopUpdate({
+        currentVersion: app.getVersion(),
+        platform: process.platform,
+        arch: process.arch,
+        installMode: api.desktopInstallMode(),
+        fetchImpl,
+      });
+      state.availableUpdate = update.hasUpdate ? update : null;
+      if (update.hasUpdate) api.log(`desktop update available: ${update.tag}`);
+      api.sendStatus();
+      return update;
+    } catch {
+      return { hasUpdate: false };
+    }
+  }
+
+  function resolveDesktopUpdateDir(installMode) {
+    const fallbackDir = path.join(app.getPath("userData"), "updates");
+    if (installMode === "portable" && process.env?.PORTABLE_EXECUTABLE_FILE) {
+      const portableDir = path.dirname(process.env.PORTABLE_EXECUTABLE_FILE);
+      try {
+        fs.accessSync(portableDir, fs.constants.W_OK);
+        return portableDir;
+      } catch {
+        return fallbackDir;
+      }
+    }
+    return state.installLayout?.updatesDir || fallbackDir;
+  }
+
+  async function updateDesktopApp() {
+    if (state.setupTask || state.componentUpdate?.running) {
+      return { ok: false, error: "已有安装或更新任务正在运行。" };
+    }
+    const installMode = api.desktopInstallMode();
+    if (installMode === "none") {
+      return { ok: false, error: "当前运行环境不支持应用内更新，请前往 GitHub 发布页手动下载。" };
+    }
+    state.componentUpdate = {
+      target: "desktop",
+      running: true,
+      detail: "正在获取桌面端更新信息…",
+      percent: null,
+      error: "",
+    };
+    api.sendStatus();
+    const logger = createLogger(path.join(state.logDir, "install.log"));
+    try {
+      let update = state.availableUpdate;
+      if (!update?.hasUpdate || !update.asset) {
+        update = await refreshDesktopUpdateInfo();
+      }
+      if (!update?.hasUpdate) {
+        state.componentUpdate = {
+          target: "desktop",
+          running: false,
+          percent: 100,
+          detail: `当前桌面端已是最新版本（v${app.getVersion()}）`,
+          error: "",
+        };
+        api.sendStatus();
+        return { ok: true, version: `v${app.getVersion()}` };
+      }
+      if (!update.asset) {
+        throw new Error("未找到匹配当前系统的安装包资产，请前往 GitHub 发布页手动下载");
+      }
+      const fetchImpl = await api.setupFetch(null, "");
+      const destDir = resolveDesktopUpdateDir(installMode);
+      const onProgress = (progress) => {
+        state.componentUpdate = {
+          target: "desktop",
+          running: true,
+          percent: Number.isFinite(progress?.percent) ? progress.percent : null,
+          detail: progress?.detail || "正在下载桌面端更新…",
+          error: "",
+        };
+        api.sendStatus();
+      };
+      const result = await downloadDesktopUpdate({
+        update,
+        destDir,
+        fetchImpl,
+        log: logger,
+        onProgress,
+      });
+
+      if (installMode === "portable") {
+        shell?.showItemInFolder?.(result.filePath);
+        state.componentUpdate = {
+          target: "desktop",
+          running: false,
+          percent: 100,
+          detail: `新版便携端 ${result.fileName} 已下载并校验完成，请关闭当前窗口后运行新文件`,
+          error: "",
+        };
+        api.sendStatus();
+        return { ok: true, version: result.tag, filePath: result.filePath, mode: "portable" };
+      }
+
+      state.componentUpdate = {
+        target: "desktop",
+        running: true,
+        percent: 100,
+        detail: "校验通过，正在停止后端并启动新版安装程序…",
+        error: "",
+      };
+      api.sendStatus();
+      state.startup = null;
+      state.backend?.endStartupPreview?.();
+      await stopConfiguredLocalBackend();
+      state.loadedConsoleUrl = "";
+      api.consoleUnavailable();
+
+      if (typeof spawnInstaller === "function") {
+        await spawnInstaller(result.filePath, result);
+      } else {
+        const child = spawn(result.filePath, [], {
+          detached: true,
+          stdio: "ignore",
+        });
+        child.unref();
+      }
+      logger(`已启动新版安装程序：${result.filePath}`);
+      state.desktopUpdateLaunching = true;
+      state.componentUpdate = {
+        target: "desktop",
+        running: false,
+        percent: 100,
+        detail: `已启动 ${result.tag} 安装程序，桌面端即将退出以完成更新`,
+        error: "",
+      };
+      api.sendStatus();
+      timers.setTimeout(() => {
+        state.quitting = true;
+        app.quit();
+      }, 150);
+      return { ok: true, version: result.tag, filePath: result.filePath, mode: "nsis" };
+    } catch (error) {
+      const msg = error?.message || String(error);
+      logger(`更新桌面端失败：${msg}`);
+      state.desktopUpdateLaunching = false;
+      state.componentUpdate = { target: "desktop", running: false, percent: null, detail: "", error: msg };
+      api.sendStatus();
+      return { ok: false, error: msg };
+    }
+  }
+
+  async function configureRenderBrowser(input) {
+    if (state.setupTask || state.componentUpdate?.running) {
+      return { ok: false, error: "已有安装或更新任务正在运行。" };
+    }
+    const action = typeof input === "string" ? input : input?.action;
+    if (!["reuse", "install", "pillow"].includes(action)) {
+      return { ok: false, error: "不支持的渲染浏览器操作。" };
+    }
+    const backendDir = state.config?.backendCwd || "";
+    if (!backendDir || !isPallasBotDir(backendDir)) {
+      return { ok: false, error: "请先选择有效的本地后端目录。" };
+    }
+    const playwrightDir = state.installLayout?.playwrightDir || defaultPlaywrightDir({
+      platform: process.platform,
+      env: process.env,
+    });
+    const logger = createLogger(path.join(state.logDir, "install.log"));
+
+    if (action === "pillow") {
+      try {
+        applyRenderConfigToBackend(backendDir, { mode: "pillow" });
+        logger("已将帮助菜单渲染切换为轻量 Pillow 模式");
+        api.invalidateStatusCache();
+        api.sendStatus();
+        return { ok: true, detail: "已切换为轻量 Pillow 渲染，重启后端后生效。" };
+      } catch (error) {
+        return { ok: false, error: error?.message || String(error) };
+      }
+    }
+
+    if (action === "reuse") {
+      try {
+        const detected = detectRenderBrowser({
+          platform: process.platform,
+          env: process.env,
+          playwrightDir,
+        });
+        if (!detected?.available) {
+          return { ok: false, error: "未检测到可复用的本机浏览器（Edge / Chrome / Playwright Chromium）。" };
+        }
+        const config = (detected.source === "playwright" || detected.source === "playwright-cache")
+          ? { mode: "storage", storagePath: detected.storagePath }
+          : { mode: "executable", executablePath: detected.executablePath };
+        applyRenderConfigToBackend(backendDir, config);
+        logger(`已配置复用 ${detected.label} 用于高清出图`);
+        api.invalidateStatusCache();
+        api.sendStatus();
+        return { ok: true, detail: `已配置复用 ${detected.label}，重启后端后生效。` };
+      } catch (error) {
+        return { ok: false, error: error?.message || String(error) };
+      }
+    }
+
+    state.componentUpdate = {
+      target: "browser",
+      running: true,
+      detail: "正在准备下载独立 Chromium…",
+      percent: null,
+      error: "",
+    };
+    api.sendStatus();
+    try {
+      const uvPath = state.config.backendCommand || (state.installLayout?.uvDir ? findUvBinary(state.installLayout.uvDir) : "") || "uv";
+      const installed = await installPlaywrightChromium({
+        uvPath,
+        backendDir,
+        playwrightDir,
+        platform: process.platform,
+        env: process.env,
+        log: logger,
+        runProcess,
+        buildNetworkEnv,
+        onProgress(progress) {
+          state.componentUpdate = {
+            target: "browser",
+            running: true,
+            percent: Number.isFinite(progress?.percent) ? progress.percent : null,
+            detail: progress?.detail || "正在下载独立 Chromium…",
+            error: "",
+          };
+          api.sendStatus();
+        },
+      });
+      applyRenderConfigToBackend(backendDir, { mode: "storage", storagePath: installed.storagePath });
+      api.invalidateStatusCache();
+      state.componentUpdate = {
+        target: "browser",
+        running: false,
+        percent: 100,
+        detail: "独立 Chromium 已安装并启用，重启后端后生效",
+        error: "",
+      };
+      api.sendStatus();
+      return { ok: true, storagePath: installed.storagePath };
+    } catch (error) {
+      const msg = error?.message || String(error);
+      logger(`安装独立 Chromium 失败：${msg}`);
+      state.componentUpdate = { target: "browser", running: false, percent: null, detail: "", error: msg };
+      api.sendStatus();
+      return { ok: false, error: msg };
+    }
+  }
+
   async function updateComponent(target) {
+    if (target === "desktop") return updateDesktopApp();
     if (state.setupTask || state.componentUpdate?.running) return { ok: false, error: "已有安装或更新任务正在运行。" };
     const backendDir = state.config?.backendCwd || "";
     if (!backendDir || !isPallasBotDir(backendDir)) {
@@ -581,7 +851,9 @@ function createBackendService(context) {
     stopBackendAction,
     restartBackend,
     chooseBackendDir,
+    refreshDesktopUpdateInfo,
     updateComponent,
+    configureRenderBrowser,
   };
 }
 

@@ -1,6 +1,12 @@
 "use strict";
 
 const { scrubSetupLog, validateConsolePort } = require("../lib/first-run.cjs");
+const {
+  applyRenderConfigToBackend,
+  detectRenderBrowser,
+  installPlaywrightChromium,
+} = require("../lib/render-browser.cjs");
+const { isTrustedDownloadUrl, parseSha256Sums } = require("../lib/updater.cjs");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -26,6 +32,8 @@ function resolveLayout({ platform = process.platform, env = process.env, homeDir
       baseDir,
       backendDir: path.join(baseDir, "backend"),
       uvDir: path.join(baseDir, "tools", "uv"),
+      playwrightDir: path.join(baseDir, "playwright"),
+      updatesDir: path.join(baseDir, "updates"),
       manifestPath: path.join(baseDir, "install.json"),
       settingsPath: path.join(userDataDir, "settings.json"),
       logFile: path.join(userDataDir, "logs", "install.log"),
@@ -39,6 +47,8 @@ function resolveLayout({ platform = process.platform, env = process.env, homeDir
       baseDir,
       backendDir: path.join(baseDir, "backend"),
       uvDir: path.join(baseDir, "tools", "uv"),
+      playwrightDir: path.join(baseDir, "playwright"),
+      updatesDir: path.join(baseDir, "updates"),
       manifestPath: path.join(homeDir, ".config", "pallas-bot", "install.json"),
       settingsPath: path.join(userDataDir, "settings.json"),
       logFile: path.join(userDataDir, "logs", "install.log"),
@@ -52,6 +62,8 @@ function resolveLayout({ platform = process.platform, env = process.env, homeDir
     baseDir,
     backendDir: path.join(baseDir, "backend"),
     uvDir: path.join(baseDir, "tools", "uv"),
+    playwrightDir: path.join(baseDir, "playwright"),
+    updatesDir: path.join(baseDir, "updates"),
     manifestPath: path.join(configHome, "pallas-bot", "install.json"),
     settingsPath: path.join(userDataDir, "settings.json"),
     logFile: path.join(userDataDir, "logs", "install.log"),
@@ -950,7 +962,10 @@ async function runInstall(options = {}) {
     version = env.PALLAS_BOT_VERSION || "",
     releaseSha256 = env.PALLAS_BOT_SHA256 || "",
     uvVersion = env.PALLAS_UV_VERSION || "",
+    enableHtmlRender = true,
     syncProject = syncProjectWithUv,
+    detectBrowser = detectRenderBrowser,
+    installBrowser = installPlaywrightChromium,
     runProcess: execute = runProcess,
     signal, network, onProgress,
   } = options;
@@ -1058,6 +1073,70 @@ async function runInstall(options = {}) {
     platform, env, log, runProcess: run, network, signal, onProgress, syncProject,
   });
 
+  let renderBrowser = null;
+  const playwrightDir = layout.playwrightDir || path.join(layout.baseDir, "playwright");
+  if (writeInitialConfig) {
+    if (!enableHtmlRender) {
+      renderBrowser = { mode: "pillow", label: "Pillow 轻量渲染" };
+      log("已跳过高清出图浏览器组件，将配置为 Pillow 渲染");
+    } else {
+      const detected = detectBrowser({ platform, env, homeDir, playwrightDir });
+      if (detected?.available) {
+        if (detected.source === "playwright" || detected.source === "playwright-cache") {
+          renderBrowser = {
+            mode: "storage",
+            source: detected.source,
+            label: detected.label,
+            storagePath: detected.storagePath,
+            executablePath: detected.executablePath,
+          };
+          log(`复用已有的出图浏览器缓存（${detected.label}）：${detected.storagePath}`);
+        } else {
+          renderBrowser = {
+            mode: "executable",
+            source: detected.source,
+            label: detected.label,
+            executablePath: detected.executablePath,
+          };
+          log(`复用本机浏览器（${detected.label}）用于高清出图：${detected.executablePath}`);
+        }
+      } else {
+        onStage("browser");
+        try {
+          const installed = await installBrowser({
+            uvPath,
+            backendDir: layout.backendDir,
+            playwrightDir,
+            platform,
+            env,
+            network,
+            signal,
+            log,
+            onProgress,
+            runProcess: run,
+            buildNetworkEnv,
+          });
+          renderBrowser = {
+            mode: "storage",
+            source: "playwright",
+            label: "桌面端内置 Chromium",
+            storagePath: installed.storagePath,
+            executablePath: installed.executablePath,
+          };
+        } catch (error) {
+          if (error?.code === "SETUP_CANCELLED" || signal?.aborted) throw error;
+          log(`独立 Chromium 准备失败，将自动回退为 Pillow 渲染（可稍后在桌面设置中重试）：${error?.message || error}`);
+          renderBrowser = {
+            mode: "pillow",
+            source: "fallback",
+            label: "Pillow 轻量渲染（浏览器下载失败自动回退）",
+            fallback: true,
+          };
+        }
+      }
+    }
+  }
+
   onStage("configure");
   checkCancelled(signal);
   if (dbChoice) {
@@ -1078,6 +1157,10 @@ async function runInstall(options = {}) {
       }
     }
   }
+  if (renderBrowser && (writeInitialConfig || !reusedExisting)) {
+    applyRenderConfigToBackend(layout.backendDir, renderBrowser);
+    log(`已写入出图渲染配置（${renderBrowser.mode}）：${configPath}`);
+  }
   const manifest = writeManifestFile(layout.manifestPath, { uvPath, backendDir: layout.backendDir, log });
   const settings = writeSettingsFile(layout.settingsPath, {
     consolePort,
@@ -1094,6 +1177,7 @@ async function runInstall(options = {}) {
     settingsPath: layout.settingsPath,
     manifest,
     settings,
+    renderBrowser,
     version: releaseTag,
     reusedExisting,
   };
@@ -1286,6 +1370,77 @@ async function updateLocalWebui({
   return { version: release.tag };
 }
 
+async function downloadDesktopUpdate({
+  update,
+  destDir,
+  fetchImpl = globalThis.fetch,
+  signal,
+  log = () => {},
+  onProgress,
+} = {}) {
+  checkCancelled(signal);
+  const asset = update?.asset;
+  if (!asset || !asset.url || !asset.name) {
+    throw new Error("当前版本未提供可自动下载的安装包，请前往 GitHub 发布页手动下载");
+  }
+  const safeName = path.basename(String(asset.name));
+  if (!safeName || safeName !== asset.name || /[\\/]/.test(safeName) || safeName === "." || safeName === "..") {
+    throw new Error(`无效的安装包文件名：${asset.name}`);
+  }
+  if (!isTrustedDownloadUrl(asset.url)) {
+    throw new Error(`拒绝不受信任的更新下载地址：${asset.url}`);
+  }
+  let expectedSha256 = String(asset.sha256 || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
+    expectedSha256 = "";
+    if (asset.checksumsUrl && isTrustedDownloadUrl(asset.checksumsUrl)) {
+      log(`正在获取校验清单：${asset.checksumsUrl}`);
+      const response = await fetchImpl(asset.checksumsUrl, {
+        headers: { "User-Agent": USER_AGENT },
+        redirect: "follow",
+        signal: combineSignal(signal, 30000),
+      });
+      if (response.ok) {
+        const text = typeof response.text === "function"
+          ? await response.text()
+          : await new Response(response.body).text();
+        expectedSha256 = parseSha256Sums(text, safeName);
+      }
+    }
+  }
+  if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
+    throw new Error("缺少有效的 SHA-256 校验值，已中止自动更新，请前往 GitHub 发布页手动核对下载");
+  }
+
+  fs.mkdirSync(destDir, { recursive: true });
+  const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const tmpPath = path.join(destDir, `.${safeName}.tmp-${token}`);
+  const finalPath = path.join(destDir, safeName);
+  try {
+    log(`正在下载桌面端更新：${asset.url}`);
+    await downloadFile(asset.url, tmpPath, { fetchImpl, log, signal, onProgress });
+    await verifyDigest(tmpPath, expectedSha256, { log });
+    try {
+      fs.rmSync(finalPath, { force: true });
+    } catch {
+      /* ignore locked target before rename */
+    }
+    fs.renameSync(tmpPath, finalPath);
+    log(`桌面端更新包已就绪并通过 SHA-256 校验：${finalPath}`);
+    return {
+      filePath: finalPath,
+      fileName: safeName,
+      sha256: expectedSha256,
+      installMode: asset.installMode || "nsis",
+      tag: update.tag || "",
+      version: update.version || "",
+    };
+  } catch (error) {
+    fs.rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
 module.exports = {
   DEFAULT_BACKEND_ARGS,
   DEFAULT_CONSOLE_URL,
@@ -1296,6 +1451,7 @@ module.exports = {
   buildNetworkEnv,
   checkCancelled,
   combineSignal,
+  downloadDesktopUpdate,
   killChildTree,
   rewriteDownloadUrl,
   syncProjectWithUv,

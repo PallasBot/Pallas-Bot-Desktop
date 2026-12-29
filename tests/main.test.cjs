@@ -641,3 +641,143 @@ test("status caches component versions and log locations until expiry or invalid
   api.invalidateStatusCache();
   assert.equal(api.buildStatus().localVersions.bot, "v3");
 });
+
+test("desktop in-app update verifies installer, stops backend, spawns installer, and quits on NSIS", async t => {
+  const crypto = require("node:crypto");
+  const payload = Buffer.from("nsis-setup-binary");
+  const digest = crypto.createHash("sha256").update(payload).digest("hex");
+  const launched = [];
+  const { app, api, state, root, context, clock } = desktop(
+    t,
+    {},
+    { shell: { showItemInFolder: t.mock.fn() } },
+    { spawnInstaller: async (filePath) => { launched.push(filePath); } },
+  );
+  app.getPath = () => root;
+  state.logDir = path.join(root, "logs");
+  state.installLayout = {
+    baseDir: root,
+    backendDir: path.join(root, "backend"),
+    updatesDir: path.join(root, "updates"),
+    playwrightDir: path.join(root, "playwright"),
+  };
+  const stopAndWait = t.mock.fn(async () => true);
+  state.backend = { isRunning: () => true, stopAndWait, endStartupPreview: () => {}, getStatus: () => ({ running: true }) };
+  state.availableUpdate = {
+    hasUpdate: true,
+    version: "0.3.0",
+    tag: "v0.3.0",
+    url: "https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.0",
+    asset: {
+      name: "Pallas-Bot-Setup-0.3.0-x64.exe",
+      url: "http://127.0.0.1:9999/Pallas-Bot-Setup-0.3.0-x64.exe",
+      sha256: digest,
+      checksumsUrl: "",
+      installMode: "nsis",
+    },
+  };
+  context.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ "content-length": String(payload.length) }),
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(payload);
+        controller.close();
+      },
+    }),
+  });
+
+  const res = await api.updateComponent("desktop");
+  assert.equal(res.ok, true);
+  assert.equal(res.mode, "nsis");
+  assert.equal(stopAndWait.mock.callCount(), 1);
+  assert.equal(launched.length, 1);
+  assert.ok(fs.existsSync(launched[0]));
+  clock.fire(150);
+  assert.equal(app.quit.mock.callCount(), 1);
+});
+
+test("desktop portable update downloads and reveals file without quitting", async t => {
+  const crypto = require("node:crypto");
+  const payload = Buffer.from("portable-binary");
+  const digest = crypto.createHash("sha256").update(payload).digest("hex");
+  const showItemInFolder = t.mock.fn();
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-portable-"));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  const { app, api, state, root, context } = desktop(
+    t,
+    { PORTABLE_EXECUTABLE_FILE: path.join(tempRoot, "Pallas-Bot-Portable-0.2.0-x64.exe") },
+    { shell: { showItemInFolder } },
+  );
+  app.isPackaged = true;
+  app.getPath = () => root;
+  state.logDir = path.join(root, "logs");
+  state.availableUpdate = {
+    hasUpdate: true,
+    version: "0.3.0",
+    tag: "v0.3.0",
+    url: "https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.0",
+    asset: {
+      name: "Pallas-Bot-Portable-0.3.0-x64.exe",
+      url: "http://127.0.0.1:9999/Pallas-Bot-Portable-0.3.0-x64.exe",
+      sha256: digest,
+      checksumsUrl: "",
+      installMode: "portable",
+    },
+  };
+  context.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ "content-length": String(payload.length) }),
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(payload);
+        controller.close();
+      },
+    }),
+  });
+
+  const res = await api.updateComponent("desktop");
+  assert.equal(res.ok, true);
+  assert.equal(res.mode, "portable");
+  assert.equal(showItemInFolder.mock.callCount(), 1);
+  assert.equal(app.quit.mock.callCount(), 0);
+});
+
+test("configureRenderBrowser reuses detected browser and switches to pillow", async t => {
+  const fakeEdge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+  const { api, config, root, state } = desktop(
+    t,
+    {},
+    {},
+    {
+      detectRenderBrowser: () => ({
+        available: true,
+        source: "edge",
+        label: "Microsoft Edge",
+        executablePath: fakeEdge,
+        storagePath: path.join(root, "playwright"),
+      }),
+    },
+  );
+  fs.mkdirSync(path.join(root, "pallas"));
+  fs.mkdirSync(path.join(root, "config"));
+  fs.writeFileSync(path.join(root, "pyproject.toml"), 'version = "4.9.2"\n');
+  fs.writeFileSync(path.join(root, "config", "pallas.toml"), '[bootstrap]\nport = 8088\n');
+  config.backendCwd = root;
+  state.logDir = path.join(root, "logs");
+
+  const { readTomlEnv } = require("../lib/render-browser.cjs");
+  const reused = await api.configureRenderBrowser("reuse");
+  assert.equal(reused.ok, true);
+  const envAfterReuse = readTomlEnv(fs.readFileSync(path.join(root, "config", "pallas.toml"), "utf8"));
+  assert.equal(envAfterReuse.PALLAS_HELP_RENDERER, "html");
+  assert.equal(envAfterReuse.RENDER_PLAYWRIGHT__EXECUTABLE_PATH, fakeEdge);
+
+  const pillow = await api.configureRenderBrowser("pillow");
+  assert.equal(pillow.ok, true);
+  const envAfterPillow = readTomlEnv(fs.readFileSync(path.join(root, "config", "pallas.toml"), "utf8"));
+  assert.equal(envAfterPillow.PALLAS_HELP_RENDERER, "pillow");
+  assert.equal(envAfterPillow.RENDER_PLAYWRIGHT__EXECUTABLE_PATH, undefined);
+});
