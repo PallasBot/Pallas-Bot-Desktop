@@ -1082,24 +1082,13 @@ async function runInstall(options = {}) {
     } else {
       const detected = detectBrowser({ platform, env, homeDir, playwrightDir });
       if (detected?.available) {
-        if (detected.source === "playwright") {
-          renderBrowser = {
-            mode: "storage",
-            source: detected.source,
-            label: detected.label,
-            storagePath: detected.storagePath,
-            executablePath: detected.executablePath,
-          };
-          log(`复用桌面端内置出图浏览器（${detected.label}）：${detected.storagePath}`);
-        } else {
-          renderBrowser = {
-            mode: "executable",
-            source: detected.source,
-            label: detected.label,
-            executablePath: detected.executablePath,
-          };
-          log(`复用本机浏览器（${detected.label}）用于高清出图：${detected.executablePath}`);
-        }
+        renderBrowser = {
+          mode: "executable",
+          source: detected.source,
+          label: detected.label,
+          executablePath: detected.executablePath,
+        };
+        log(`复用本机浏览器（${detected.label}）用于高清出图：${detected.executablePath}`);
       } else {
         onStage("browser");
         try {

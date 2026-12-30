@@ -227,4 +227,19 @@ test("falls back to releases.atom + SHA256SUMS.txt when GitHub API is rate limit
     },
   });
   assert.deepEqual(unbuilt, { hasUpdate: false });
+
+  // Non-Windows / installMode=none still receives update notice without requiring Windows SHA256SUMS.txt
+  const noticeOnly = await checkForDesktopUpdate({
+    currentVersion: "0.3.0-beta.1",
+    platform: "linux",
+    arch: "x64",
+    installMode: "none",
+    fetchImpl: async (url) => {
+      if (url.includes("api.github.com")) return { ok: false, status: 403 };
+      if (url.endsWith("/releases.atom")) return { ok: true, status: 200, text: async () => atomXml };
+      return { ok: false, status: 404 };
+    },
+  });
+  assert.equal(noticeOnly.hasUpdate, true);
+  assert.equal(noticeOnly.tag, "v0.3.0-beta.2");
 });

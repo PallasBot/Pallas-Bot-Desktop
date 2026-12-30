@@ -720,9 +720,7 @@ function createBackendService(context) {
         if (!detected?.available) {
           return { ok: false, error: "未检测到可复用的本机浏览器（Edge / Chrome / Playwright Chromium）。" };
         }
-        const config = detected.source === "playwright"
-          ? { mode: "storage", storagePath: detected.storagePath }
-          : { mode: "executable", executablePath: detected.executablePath };
+        const config = { mode: "executable", executablePath: detected.executablePath };
         applyRenderConfigToBackend(backendDir, config);
         logger(`已配置复用 ${detected.label} 用于高清出图`);
         api.invalidateStatusCache();
