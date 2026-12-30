@@ -125,7 +125,7 @@ function createIpc(context) {
     });
     ipcMain.handle("desktop:select-backend-dir", () => api.chooseBackendDir());
     ipcMain.handle("desktop:set-console-url", async (event, rawUrl) => {
-      if (!trustedShell(event) || state.setupTask) {
+      if (!trustedShell(event) || state.setupTask || state.installingDesktop) {
         return { ok: false, error: "当前无法修改控制台地址。" };
       }
       const text = String(rawUrl ?? "").trim();
@@ -176,6 +176,12 @@ function createIpc(context) {
         return { ok: false, error: "设置参数无效。" };
       }
       const nextPatch = {};
+      if ("autoUpdateDesktop" in patch) {
+        if (!api.canAutoUpdate() || typeof patch.autoUpdateDesktop !== "boolean") {
+          return { ok: false, error: "仅为当前用户安装的 Windows 桌面端支持自动更新。" };
+        }
+        nextPatch.autoUpdateDesktop = patch.autoUpdateDesktop;
+      }
       if ("autoStartBackend" in patch) nextPatch.autoStartBackend = Boolean(patch.autoStartBackend);
       if ("closeToTray" in patch) {
         nextPatch.closeToTray = Boolean(patch.closeToTray);
@@ -201,6 +207,7 @@ function createIpc(context) {
         updateSettingsFile(state.config.settingsPath, nextPatch);
         Object.assign(state.config, nextPatch);
         if (nextPatch.theme) api.applyWindowTheme();
+        if ("autoUpdateDesktop" in nextPatch) api.scheduleUpdateCheck(0);
       } catch (error) {
         api.log(`update desktop settings failed: ${error?.message || error}`);
         if (appliedAutoLaunch) {

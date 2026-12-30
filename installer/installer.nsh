@@ -124,10 +124,15 @@
   ClearErrors
   FileOpen $0 "$INSTDIR\resources\desktop-installed" w
   ${If} ${Errors}
-    MessageBox MB_ICONSTOP "无法记录 Pallas-Bot 桌面应用安装状态。"
+    MessageBox MB_ICONSTOP|MB_OK "无法记录 Pallas-Bot 桌面应用安装状态。" /SD IDOK
     Abort
   ${EndIf}
+  FileWrite $0 "$installMode"
   FileClose $0
+  ; Pass --updated directly to the executable even when a shortcut exists.
+  ${If} ${Silent}
+    StrCpy $launchLink "$appExe"
+  ${EndIf}
 !macroend
 
 !macro customUnInstall

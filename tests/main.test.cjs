@@ -786,22 +786,23 @@ test("status caches component versions and log locations until expiry or invalid
   assert.equal(api.buildStatus().localVersions.bot, "v3");
 });
 
-test("desktop in-app update verifies installer, stops backend, spawns installer, and quits on NSIS", async t => {
+function installedUpdate(t) {
   const crypto = require("node:crypto");
   const payload = Buffer.from("nsis-setup-binary");
   const digest = crypto.createHash("sha256").update(payload).digest("hex");
   const launched = [];
-  const { app, api, state, root, context, clock } = desktop(
+  const { app, api, state, root, context, clock, events } = desktop(
     t,
     {},
     { shell: { showItemInFolder: t.mock.fn() } },
-    { spawnInstaller: async (filePath) => { launched.push(filePath); } },
+    { spawnInstaller: async (filePath, result, args) => { launched.push({ filePath, args }); } },
   );
   app.getPath = () => root;
   state.logDir = path.join(root, "logs");
   state.installLayout = {
     baseDir: root,
     backendDir: path.join(root, "backend"),
+    currentUser: true,
     updatesDir: path.join(root, "updates"),
     playwrightDir: path.join(root, "playwright"),
   };
@@ -814,7 +815,7 @@ test("desktop in-app update verifies installer, stops backend, spawns installer,
     url: "https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.0",
     asset: {
       name: "Pallas-Bot-Setup-0.3.0-x64.exe",
-      url: "http://127.0.0.1:9999/Pallas-Bot-Setup-0.3.0-x64.exe",
+      url: "https://github.com/PallasBot/Pallas-Bot-Desktop/releases/download/v0.3.0/Pallas-Bot-Setup-0.3.0-x64.exe",
       sha256: digest,
       checksumsUrl: "",
       installMode: "nsis",
@@ -832,14 +833,243 @@ test("desktop in-app update verifies installer, stops backend, spawns installer,
     }),
   });
 
+  return { app, api, state, root, context, clock, events, launched, stopAndWait };
+}
+
+test("desktop in-app update verifies installer, stops backend, spawns installer, and quits on NSIS", async t => {
+  const { app, api, clock, launched, stopAndWait } = installedUpdate(t);
   const res = await api.updateComponent("desktop");
   assert.equal(res.ok, true);
   assert.equal(res.mode, "nsis");
   assert.equal(stopAndWait.mock.callCount(), 1);
   assert.equal(launched.length, 1);
-  assert.ok(fs.existsSync(launched[0]));
+  assert.ok(fs.existsSync(launched[0].filePath));
+  assert.deepEqual(launched[0].args, []);
   clock.fire(150);
   assert.equal(app.quit.mock.callCount(), 1);
+});
+
+test("automatic updates require opt-in and skip busy or portable installations", async t => {
+  const { api, state, launched } = installedUpdate(t);
+  assert.equal(api.buildStatus().autoUpdateDesktop, false);
+  await api.tryAutoUpdate();
+  state.config.autoUpdateDesktop = true;
+  state.setupTask = {};
+  await api.tryAutoUpdate();
+  state.setupTask = null;
+  state.installLayout.currentUser = false;
+  await api.tryAutoUpdate();
+  state.installLayout = null;
+  await api.tryAutoUpdate();
+  assert.equal(launched.length, 0);
+});
+
+for (const running of [true, false]) {
+  test("automatic NSIS restart restores managed running=" + running + " once", async t => {
+    const { app, api, state, launched, stopAndWait, clock } = installedUpdate(t);
+    state.config.autoUpdateDesktop = true;
+    state.config.autoStartBackend = !running;
+    state.backend.isRunning = () => running;
+    await Promise.all([api.tryAutoUpdate(), api.tryAutoUpdate()]);
+    assert.equal(launched.length, 1);
+    assert.deepEqual(launched[0].args, ["/S", "/currentuser", "--updated", "--force-run"]);
+    assert.equal(stopAndWait.mock.callCount(), Number(running));
+    clock.fire(150);
+    assert.equal(app.quit.mock.callCount(), 1);
+    app.getVersion = () => "0.3.0";
+    assert.equal(api.consumeUpdateResume(["--updated"]), running);
+    assert.equal(api.consumeUpdateResume(["--updated"]), undefined);
+    assert.equal(state.config.autoStartBackend, !running);
+  });
+}
+
+test("failed validation or backend stop never starts a silent installer", async t => {
+  const { api, state, launched, stopAndWait } = installedUpdate(t);
+  state.config.autoUpdateDesktop = true;
+  const digest = state.availableUpdate.asset.sha256;
+  state.availableUpdate.asset.sha256 = "0".repeat(64);
+  await api.tryAutoUpdate();
+  assert.equal(stopAndWait.mock.callCount(), 0);
+  state.availableUpdate.asset.sha256 = digest;
+  state.backend.stopAndWait = async () => false;
+  await api.tryAutoUpdate();
+  assert.match(state.componentUpdate.error, /停止/);
+  assert.equal(launched.length, 0);
+});
+
+test("only the trusted installed shell can opt in, with an immediate and recurring check", async t => {
+  const { api, state, clock, root, invoke } = shellFixture(t);
+  const save = value => invoke("update-desktop-settings", { autoUpdateDesktop: value });
+  assert.equal((await save(true)).ok, false);
+  state.installLayout = { backendDir: root };
+  assert.equal((await save(true)).ok, false);
+  state.installLayout.currentUser = true;
+  assert.equal((await save("true")).ok, false);
+  api.refreshDesktopUpdateInfo = t.mock.fn(async () => {});
+  assert.ok((await save(true)).ok);
+  assert.ok(resolveConfig({ argv: [], env: {}, userDataDir: root }).autoUpdateDesktop);
+  clock.fire(0);
+  clock.fire(21600000);
+  assert.equal(api.refreshDesktopUpdateInfo.mock.callCount(), 2);
+  assert.ok((await save(false)).ok);
+  assert.ok(![...clock.pending].some(task => task.ms === 21600000));
+});
+
+test("disabling during download leaves the running backend untouched", async t => {
+  const { api, state, launched, stopAndWait } = installedUpdate(t);
+  state.config.autoUpdateDesktop = true;
+  const pending = api.tryAutoUpdate();
+  state.config.autoUpdateDesktop = false;
+  await pending;
+  assert.equal(stopAndWait.mock.callCount(), 0);
+  assert.equal(launched.length, 0);
+  assert.equal(state.componentUpdate.running, false);
+});
+
+test("a failed installer launch restores the managed process and removes its marker", async t => {
+  const { api, state, root, app } = installedUpdate(t);
+  state.config.autoUpdateDesktop = true;
+  let running = true;
+  state.backend.isRunning = () => running;
+  state.backend.stopAndWait = async () => { running = false; return true; };
+  api.startBackend = async () => { running = true; };
+  api.launchInstaller = async () => { throw new Error("spawn failed"); };
+  await api.tryAutoUpdate();
+  assert.match(state.componentUpdate.error, /spawn failed/);
+  assert.equal(running, true);
+  assert.equal(state.installingDesktop, false);
+  assert.equal(fs.existsSync(path.join(root, "desktop-update-resume.json")), false);
+  assert.equal(app.quit.mock.callCount(), 0);
+});
+
+test("an update cannot interrupt startup that began during download", async t => {
+  const { api, state, launched, stopAndWait } = installedUpdate(t);
+  state.config.autoUpdateDesktop = true;
+  const pending = api.tryAutoUpdate();
+  state.startup = { endedAt: null, phase: "starting" };
+  await pending;
+  assert.equal(launched.length, 0);
+  assert.equal(stopAndWait.mock.callCount(), 0);
+  assert.equal(state.startup.phase, "starting");
+  assert.equal(state.componentUpdate, null);
+});
+
+test("automatic restart respects the pre-update process state over the saved preference", async t => {
+  for (const running of [true, false]) {
+    const { state, originalEnsure, context, api } = desktop(t);
+    state.config.autoStartBackend = !running;
+    state.config.backendCommand = "uv";
+    state.resumeBackend = running;
+    state.detectionAttempted = true;
+    state.backend = { isRunning: () => false, start: t.mock.fn(() => ({ running: true })) };
+    context.fetch = async () => ({ status: 503 });
+    api.waitForHealth = async () => { state.quitting = true; };
+    await originalEnsure();
+    assert.equal(state.backend.start.mock.callCount(), Number(running));
+    assert.equal(state.resumeBackend, undefined);
+  }
+});
+
+test("automatic check selects stable over the matching beta and leaves external Bot alone", async t => {
+  const { app, api, state, context, launched, root } = installedUpdate(t);
+  app.getVersion = () => "0.3.0-beta.4";
+  state.config.autoUpdateDesktop = true;
+  state.config.backendCwd = root;
+  state.backend.isRunning = () => false;
+  state.consoleReady = true;
+  state.hiddenToTray = true;
+  const asset = state.availableUpdate.asset;
+  state.availableUpdate = null;
+  const download = context.fetch;
+  context.fetch = async url => url.startsWith("https://api.github.com/") ? {
+    ok: true, json: async () => [{
+      tag_name: "v0.3.0", html_url: "https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.0",
+      assets: [{ name: asset.name, browser_download_url: asset.url, digest: "sha256:" + asset.sha256 }],
+    }],
+  } : download();
+  const tryAutoUpdate = api.tryAutoUpdate;
+  let pending;
+  api.tryAutoUpdate = () => (pending = tryAutoUpdate());
+  await api.refreshDesktopUpdateInfo();
+  await pending;
+  assert.equal(launched.length, 1);
+  app.getVersion = () => "0.3.0";
+  assert.equal(api.consumeUpdateResume(["--updated"]), false);
+  assert.equal(state.resumeToTray, true);
+});
+
+test("mismatched restart does not retry the same installer", async t => {
+  const { api, state, launched } = installedUpdate(t);
+  state.config.autoUpdateDesktop = true;
+  await api.tryAutoUpdate();
+  assert.equal(api.consumeUpdateResume(["--updated"]), undefined);
+  state.installingDesktop = false;
+  state.desktopUpdateLaunching = false;
+  await api.tryAutoUpdate();
+  assert.equal(launched.length, 1);
+});
+
+test("quitting cancels background downloads without launching the installer", async t => {
+  const { api, state, launched, events } = installedUpdate(t);
+  state.config.autoUpdateDesktop = true;
+  state.backend.isRunning = () => false;
+  const pending = api.tryAutoUpdate();
+  const preventDefault = t.mock.fn();
+  events["before-quit"]({ preventDefault });
+  assert.equal(preventDefault.mock.callCount(), 0);
+  assert.deepEqual(await pending, { ok: false, canceled: true });
+  assert.equal(state.autoDownload, null);
+  assert.equal(launched.length, 0);
+});
+
+test("a visible dialog defers automatic updates until idle without a second network check", async t => {
+  const { api, state, clock } = installedUpdate(t);
+  state.config.autoUpdateDesktop = true;
+  state.overlayVisible = true;
+  api.updateDesktopApp = t.mock.fn(async () => ({ ok: true }));
+  await api.tryAutoUpdate();
+  assert.equal(api.updateDesktopApp.mock.callCount(), 0);
+  state.overlayVisible = false;
+  clock.fire(60000);
+  assert.equal(api.updateDesktopApp.mock.callCount(), 1);
+});
+
+test("silent install rejects assets for another version or repository", async t => {
+  const { state, launched, api, stopAndWait } = installedUpdate(t);
+  state.config.autoUpdateDesktop = true;
+  const asset = state.availableUpdate.asset;
+  const original = asset.url;
+  asset.url = original.replace("PallasBot/", "other/");
+  await api.tryAutoUpdate();
+  asset.url = original.replace("v0.3.0", "v0.2.0");
+  await api.tryAutoUpdate();
+  assert.equal(launched.length, 0);
+  assert.equal(stopAndWait.mock.callCount(), 0);
+});
+
+test("a healthy backend can recover without a renderer during tray sleep", async t => {
+  const { state, api, originalEnsure, clock, views } = shellFixture(t);
+  await originalEnsure();
+  api.hideToTray();
+  clock.fire(300000);
+  api.consoleUnavailable();
+  api.beginStartup("managed", "waiting");
+  await originalEnsure();
+  assert.equal(state.mainWindow, null);
+  assert.equal(state.startup.phase, "ready");
+  assert.equal(state.consoleReady, true);
+  api.showMainWindow();
+  await settle();
+  assert.equal(views.length, 1);
+});
+
+test("directory selection blocks automatic installation until closed", async t => {
+  const { state, api, launched, clock } = installedUpdate(t);
+  state.config.autoUpdateDesktop = true;
+  state.choosingBackend = true;
+  await api.tryAutoUpdate();
+  assert.equal(launched.length, 0);
+  assert.ok([...clock.pending].some(timer => timer.ms === 60000));
 });
 
 test("desktop portable update downloads and reveals file without quitting", async t => {

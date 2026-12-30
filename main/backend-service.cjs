@@ -1,6 +1,6 @@
 "use strict";
 
-const { execFile, spawn } = require("node:child_process");
+const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -27,7 +27,7 @@ const { safeStartupLine } = require("../lib/startup-preview.cjs");
 const { defaultBackendLaunch, isPallasBotDir } = require("../lib/detect.cjs");
 
 function createBackendService(context) {
-  const { state, api, electron, timers, process, fetch, checkSetupPort, detect, detectRenderBrowser, spawnInstaller } = context;
+  const { state, api, electron, timers, process, fetch, checkSetupPort, detect, detectRenderBrowser } = context;
   const { app, dialog, shell } = electron;
 
   function beginStartup(mode = "connection", phase = "checking") {
@@ -146,7 +146,7 @@ function createBackendService(context) {
       env,
       logFile: path.join(state.logDir, "backend.log"),
       gracefulStop,
-      canStart: () => !state.quitting && !state.shutdownInProgress,
+      canStart: () => !state.installingDesktop && !state.quitting && !state.shutdownInProgress,
       onStartupOutput: () => {
         if (state.quitting || state.startup?.mode !== "managed" || state.startup.endedAt !== null || state.startupOutputTimer !== null) return;
         // Publish the first line immediately; subsequent chunks remain throttled.
@@ -335,7 +335,7 @@ function createBackendService(context) {
   }
 
   async function ensureConsole({ force = false, allowAutoStart = true } = {}) {
-    if (state.setupTask || state.quitting) return;
+    if (state.installingDesktop || state.setupTask || state.quitting) return;
     resetHealthPolling();
     if (force && state.consoleReady) api.consoleUnavailable();
     const generation = ++state.loadGeneration;
@@ -348,12 +348,14 @@ function createBackendService(context) {
     api.sendStatus();
     if (generation !== state.loadGeneration || state.quitting) return;
 
+    let resumeBackend;
     let startedBackend = state.startup?.mode === "managed";
     while (!state.quitting && generation === state.loadGeneration) {
       const healthy = await checkHealth();
       if (generation !== state.loadGeneration || state.quitting) return;
       if (state.startup?.phase === "failed") return;
       if (healthy) {
+        state.resumeBackend = undefined;
         await api.displayConsole(generation);
         return;
       }
@@ -373,11 +375,15 @@ function createBackendService(context) {
       } else if (!api.setupAllowed() && state.setup) {
         api.setSetup(null);
       }
+      if (allowAutoStart && state.resumeBackend !== undefined) {
+        resumeBackend = state.resumeBackend;
+        state.resumeBackend = undefined;
+      }
       if (
         allowAutoStart &&
         !startedBackend &&
         state.config.backendCommand &&
-        (state.config.autoStartBackend || state.config.smokeTest) &&
+        ((resumeBackend ?? state.config.autoStartBackend) || state.config.smokeTest) &&
         state.backend &&
         !state.backend.isRunning()
       ) {
@@ -405,6 +411,7 @@ function createBackendService(context) {
   }
 
   async function startBackend() {
+    if (state.installingDesktop) return { ok: false, error: "正在安装桌面端更新。" };
     if (state.quitting || state.shutdownInProgress) return { ok: false, error: "桌面应用正在退出。" };
     if (state.setupTask) return { ok: false, error: "请等待首次设置完成。" };
     resetHealthPolling();
@@ -446,6 +453,7 @@ function createBackendService(context) {
   }
 
   async function restartBackend() {
+    if (state.installingDesktop) return { ok: false, error: "正在安装桌面端更新。" };
     if (state.quitting || state.shutdownInProgress) return { ok: false, error: "桌面应用正在退出。" };
     if (state.setupTask) return { ok: false, error: "请等待首次设置完成。" };
     resetHealthPolling();
@@ -472,6 +480,16 @@ function createBackendService(context) {
   }
 
   async function chooseBackendDir() {
+    if (state.installingDesktop || state.choosingBackend) return { ok: false, error: "请等待当前任务完成。" };
+    state.choosingBackend = true;
+    try {
+      return await selectBackendDir();
+    } finally {
+      state.choosingBackend = false;
+    }
+  }
+
+  async function selectBackendDir() {
     if (state.setupTask) return { ok: false, error: "请等待首次设置完成。" };
     if (!state.mainWindow || state.mainWindow.isDestroyed()) return { ok: false, error: "窗口不可用" };
     const result = await dialog.showOpenDialog(state.mainWindow, {
@@ -543,6 +561,7 @@ function createBackendService(context) {
       state.availableUpdate = update.hasUpdate ? update : null;
       if (update.hasUpdate) api.log(`desktop update available: ${update.tag}`);
       api.sendStatus();
+      if (update.hasUpdate) void api.tryAutoUpdate();
       return update;
     } catch {
       return { hasUpdate: false };
@@ -563,8 +582,8 @@ function createBackendService(context) {
     return state.installLayout?.updatesDir || fallbackDir;
   }
 
-  async function updateDesktopApp() {
-    if (state.setupTask || state.componentUpdate?.running) {
+  async function updateDesktopApp(autoSignal) {
+    if (state.quitting || state.shutdownInProgress || state.desktopUpdateLaunching || state.setupTask || state.componentUpdate?.running) {
       return { ok: false, error: "已有安装或更新任务正在运行。" };
     }
     const installMode = api.desktopInstallMode();
@@ -612,6 +631,7 @@ function createBackendService(context) {
         api.sendStatus();
       };
       const result = await downloadDesktopUpdate({
+        signal: autoSignal,
         update,
         destDir,
         fetchImpl,
@@ -640,21 +660,17 @@ function createBackendService(context) {
         error: "",
       };
       api.sendStatus();
-      state.startup = null;
-      state.backend?.endStartupPreview?.();
-      await stopConfiguredLocalBackend();
+      if (autoSignal) {
+        autoSignal.throwIfAborted();
+        await api.installAutomatically(result);
+      } else {
+        state.startup = null;
+        state.backend?.endStartupPreview?.();
+        await stopConfiguredLocalBackend();
+        await api.launchInstaller(result, []);
+      }
       state.loadedConsoleUrl = "";
       api.consoleUnavailable();
-
-      if (typeof spawnInstaller === "function") {
-        await spawnInstaller(result.filePath, result);
-      } else {
-        const child = spawn(result.filePath, [], {
-          detached: true,
-          stdio: "ignore",
-        });
-        child.unref();
-      }
       logger(`已启动新版安装程序：${result.filePath}`);
       state.desktopUpdateLaunching = true;
       state.componentUpdate = {
@@ -671,6 +687,11 @@ function createBackendService(context) {
       }, 150);
       return { ok: true, version: result.tag, filePath: result.filePath, mode: "nsis" };
     } catch (error) {
+      if (autoSignal?.aborted) {
+        state.componentUpdate = null;
+        api.sendStatus();
+        return { ok: false, canceled: true };
+      }
       const msg = error?.message || String(error);
       logger(`更新桌面端失败：${msg}`);
       state.desktopUpdateLaunching = false;
@@ -850,6 +871,7 @@ function createBackendService(context) {
     restartBackend,
     chooseBackendDir,
     refreshDesktopUpdateInfo,
+    updateDesktopApp,
     updateComponent,
     configureRenderBrowser,
   };

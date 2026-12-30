@@ -56,7 +56,7 @@ function createWindowView(context) {
   function canSuspend() {
     const win = state.mainWindow;
     return state.hiddenToTray && win && !win.isDestroyed() && !win.isVisible() &&
-      !state.setupTask && !state.overlayVisible && !state.closePromptOpen &&
+      !state.choosingBackend && !state.setupTask && !state.overlayVisible && !state.closePromptOpen &&
       !state.componentUpdate?.running && !state.desktopUpdateLaunching &&
       !state.config.smokeTest && !state.quitting && !state.shutdownInProgress && state.consoleReady;
   }
@@ -280,6 +280,13 @@ function createWindowView(context) {
   }
 
   async function displayConsole(generation = state.loadGeneration) {
+    if (state.sleepingWindow && !state.mainWindow && generation === state.loadGeneration && !state.quitting) {
+      state.consoleReady = true;
+      if (state.activeView === "home") state.activeView = "console";
+      state.trayMenuDirty = true;
+      api.finishStartup("ready");
+      return;
+    }
     const view = ensureConsoleView();
     if (!view) return;
     const contents = view.webContents;

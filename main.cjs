@@ -2,11 +2,12 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { installedWindows } = require("./lib/first-run.cjs");
+const { installedWindows, isCurrentUserInstall } = require("./lib/first-run.cjs");
 const { resolveLayout } = require("./installer/bootstrap.cjs");
 const { resolveConfig } = require("./lib/config.cjs");
 const { pathToFileURL } = require("node:url");
 const { createState, TimerRegistry } = require("./main/state.cjs");
+const { createAutoUpdate } = require("./main/auto-update.cjs");
 const { createStatus } = require("./main/status.cjs");
 const { createWindowView } = require("./main/window-view.cjs");
 const { createBackendService } = require("./main/backend-service.cjs");
@@ -37,7 +38,7 @@ function createDesktopApp(deps = {}) {
     windowSleepDelayMs: deps.windowSleepDelayMs ?? 300000,
     consoleSuspendDelayMs: deps.consoleSuspendDelayMs ?? 45000,
   };
-  Object.assign(api, createStatus(context));
+  Object.assign(api, createStatus(context), createAutoUpdate(context));
   Object.assign(api, createWindowView(context));
   Object.assign(api, createBackendService(context));
   Object.assign(api, createTrayMenu(context));
@@ -71,7 +72,10 @@ function createDesktopApp(deps = {}) {
     if (installedWindows({
       platform: process.platform, packaged: app.isPackaged, env: process.env, resourcesPath: process.resourcesPath,
     })) {
-      state.installLayout = { ...resolveLayout(), settingsPath: state.config.settingsPath, logFile: path.join(state.logDir, "install.log") };
+      state.installLayout = {
+        ...resolveLayout(), settingsPath: state.config.settingsPath, logFile: path.join(state.logDir, "install.log"),
+        currentUser: isCurrentUserInstall(process.resourcesPath),
+      };
     }
     log(
       `starting app=${app.getVersion()} electron=${process.versions.electron} platform=${process.platform} url=${state.config.consoleUrl}`,
@@ -85,6 +89,7 @@ function createDesktopApp(deps = {}) {
       }
     }
 
+    state.resumeBackend = api.consumeUpdateResume(process.argv);
     api.setupBackendManager();
 
     api.registerIpcHandlers();
@@ -92,6 +97,7 @@ function createDesktopApp(deps = {}) {
     api.applyWindowTheme();
     api.createWindow();
     api.createTray();
+    if (state.resumeToTray && state.tray) api.hideToTray();
 
     if (state.config.smokeTest) {
       timers.setTimeout(() => {
@@ -107,6 +113,7 @@ function createDesktopApp(deps = {}) {
         }
       }, 75000);
     } else {
+      api.scheduleUpdateCheck();
       void api.refreshDesktopUpdateInfo();
     }
   }
@@ -118,7 +125,9 @@ function createDesktopApp(deps = {}) {
     } else {
       app.on("second-instance", () => api.showMainWindow());
       app.on("before-quit", (event) => {
-        if (state.setupTask || (state.componentUpdate?.running && !state.desktopUpdateLaunching)) {
+        if (state.autoDownload && !state.installingDesktop) state.autoDownload.abort();
+        if (state.setupTask || (state.componentUpdate?.running && !state.desktopUpdateLaunching &&
+            (!state.autoDownload || state.installingDesktop))) {
           event.preventDefault();
           state.quitting = false;
           return;

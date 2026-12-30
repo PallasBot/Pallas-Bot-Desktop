@@ -67,6 +67,17 @@ function General() {
         checked={status.autoStartBackend}
         onChange={(autoStartBackend) => save({ autoStartBackend })}
       />
+      {status.desktopInstallMode === "nsis" && (
+        <Switch
+          label="自动更新桌面端并重启"
+          disabled={!status.canAutoUpdate}
+          detail={status.canAutoUpdate
+            ? "开启后立即检查，之后在启动时和每 6 小时检查。发现新版会自动安装并重启，正在运行的托管 Bot 会短暂停机后恢复。请提前保存编辑内容。"
+            : "仅支持为当前用户安装的版本。请使用下方的手动更新。"}
+          checked={status.autoUpdateDesktop}
+          onChange={(autoUpdateDesktop) => save({ autoUpdateDesktop })}
+        />
+      )}
       <Switch
         label="关闭窗口时最小化到托盘"
         detail="保留后台运行的 Bot。关闭此项后，关闭窗口将直接退出应用。"

@@ -4,7 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const { resolveConfig } = require("../lib/config.cjs");
 const {
-  canOfferSetup, installedWindows, scrubSetupLog, setupStatus, trustedSetupSender, validateSetupChoice,
+  canOfferSetup, installedWindows, isCurrentUserInstall, scrubSetupLog, setupStatus, trustedSetupSender, validateSetupChoice,
 } = require("../lib/first-run.cjs");
 
 test("setup only shipped to packaged, installed Windows", () => {
@@ -14,6 +14,17 @@ test("setup only shipped to packaged, installed Windows", () => {
   assert.equal(installedWindows({ ...opts, packaged: false }), false);
   assert.equal(installedWindows({ ...opts, exists: () => false }), false);
   assert.equal(installedWindows({ ...opts, env: { PORTABLE_EXECUTABLE_FILE: "portable.exe" } }), false);
+});
+
+test("silent updates require a current-user installer marker", t => {
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "pallas-scope-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(isCurrentUserInstall(dir), false);
+  for (const scope of ["", "all", "CurrentUser"]) {
+    fs.writeFileSync(path.join(dir, "desktop-installed"), scope);
+    assert.equal(isCurrentUserInstall(dir), scope === "CurrentUser");
+  }
 });
 
 test("healthy, existing, external, manually configured and portable backends skip setup", () => {

@@ -74,6 +74,7 @@ export interface DesktopSettings {
   closeToTray: boolean;
   closeActionConfirmed: boolean;
   autoStartBackend: boolean;
+  autoUpdateDesktop: boolean;
   autoLaunch: boolean;
   theme: Theme;
 }
@@ -127,6 +128,7 @@ export interface DesktopStatus extends DesktopSettings {
     asset?: DesktopUpdateAsset | null;
   } | null;
   desktopInstallMode: DesktopInstallMode;
+  canAutoUpdate: boolean;
   latestReleaseInfo: Versions | null;
   localVersions: (Versions & { isGitRepo: boolean }) | null;
   renderStatus?: RenderStatus | null;

@@ -137,6 +137,8 @@ function createStatus(context) {
       logFile: state.logFile,
       closeToTray: state.config?.closeToTray ?? false,
       closeActionConfirmed: state.config?.closeActionConfirmed ?? false,
+      canAutoUpdate: api.canAutoUpdate(),
+      autoUpdateDesktop: api.canAutoUpdate() && Boolean(state.config?.autoUpdateDesktop),
       autoStartBackend: state.config?.autoStartBackend ?? false,
       autoLaunch: state.config?.autoLaunch ?? false,
       theme: state.config?.theme ?? "system",

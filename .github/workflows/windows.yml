@@ -97,8 +97,13 @@ jobs:
           if ($blocked.ExitCode -eq 0 -or !(Test-Path "$unsafe\keep.txt")) { throw 'Installer did not reject non-empty directory' }
           Remove-Item -Recurse -Force $unsafe
           $dir = "$env:RUNNER_TEMP\Pallas Test"
-          $install = Start-Process ".\$setup" -ArgumentList "/S /D=$dir" -Wait -PassThru
+          $install = Start-Process ".\$setup" -ArgumentList "/S /currentuser /D=$dir" -Wait -PassThru
           if ($install.ExitCode -ne 0 -or !(Test-Path "$dir\resources\desktop-installed") -or !(Test-Path "$dir\Pallas-Bot.exe")) { throw 'Install failed' }
+          $marker = "$dir\resources\desktop-installed"
+          if ((Get-Content $marker -Raw) -ne "CurrentUser") { throw 'Missing per-user install scope' }
+          Set-Content $marker "upgrade probe"
+          $upgrade = Start-Process ".\$setup" -ArgumentList "/S /currentuser --updated" -Wait -PassThru
+          if ($upgrade.ExitCode -ne 0 -or (Get-Content $marker -Raw) -ne "CurrentUser") { throw 'Silent in-place upgrade failed' }
       - name: Prepare SQLite backend and open the installed console
         env:
           PALLAS_BOT_VERSION: v4.8.3
