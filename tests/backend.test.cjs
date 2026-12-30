@@ -342,3 +342,33 @@ test("startup output is captured from an actual child process", async () => {
     assert.ok(manager.getStartupPreview().includes("test error"));
   } finally { clearTimeout(timeout); }
 });
+
+test("Windows managed daemon shuts down through its own pipe without taskkill", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pallas-managed-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const child = createFakeChild();
+  const kill = t.mock.fn((_, args, opts, cb) => cb(null));
+  child.stdin = new EventEmitter();
+  child.stdin.end = t.mock.fn(() => {
+    setTimeout(() => {
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+    }, 20);
+  });
+  const manager = createBackendManager({
+    command: "uv.exe", args: ["run", "pallas", "daemon"], platform: "win32",
+    cwd: dir, logFile: path.join(dir, "backend.log"), managedDaemon: true,
+    spawnImpl: (_, args, options) => {
+      assert.equal(options.stdio[0], "pipe");
+      assert.deepEqual(args.slice(0, 3), ["run", "python", "-c"]);
+      return child;
+    },
+    execFileImpl: kill,
+  });
+  manager.start();
+  assert.equal(manager.isRunning(), true);
+  assert.equal(await manager.stopAndWait(1, 10), true);
+  assert.equal(child.stdin.end.mock.callCount(), 1);
+  assert.equal(kill.mock.callCount(), 0);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, "backend.log"), "utf8"), /forcing stop/);
+});
