@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const { Readable } = require("node:stream");
 const path = require("node:path");
 const { canOfferSetup, existingConsolePort, scrubSetupLog, setupStatus, validateBackendDir, validateSetupChoice, validateSetupOptions } = require("../lib/first-run.cjs");
-const { checkCancelled, createLogger, inspectExistingBackend, pathKey, pendingSyncDirs, runInstall } = require("../installer/bootstrap.cjs");
+const { checkCancelled, createLogger, inspectExistingBackend, loadSeedManifest, pathKey, pendingSyncDirs, runInstall } = require("../installer/bootstrap.cjs");
 const { DEFAULT_CONSOLE_URL, buildHealthUrl, updateSettingsFile } = require("../lib/config.cjs");
 
 function createSetupService(context) {
@@ -32,8 +32,19 @@ function createSetupService(context) {
     }
   }
 
+  function resolveSeedDir() {
+    if (process.env?.PALLAS_SEED_DIR) return process.env.PALLAS_SEED_DIR;
+    return process.resourcesPath ? path.join(process.resourcesPath, "seed") : "";
+  }
+
   function prefetchLatestReleaseInfo() {
     if (state.releaseInfoFetching || state.latestReleaseInfo || state.config?.smokeTest) return;
+    const seed = loadSeedManifest(resolveSeedDir(), { platform: process.platform, arch: process.arch });
+    if (seed?.bot?.tag) {
+      state.latestReleaseInfo = { bot: seed.bot.tag, webui: "随 Bot 内置" };
+      api.sendStatus();
+      return;
+    }
     state.releaseInfoFetching = true;
     api.sendStatus();
     void Promise.all([
@@ -308,6 +319,7 @@ function createSetupService(context) {
       const dbChoiceWithToken = network?.githubToken ? { ...choice, githubToken: network.githubToken } : choice;
       const result = await runInstall({
         layout,
+        seedDir: resolveSeedDir(),
         dbChoice: dbChoiceWithToken,
         overwriteConfig: Boolean(options.overwriteConfig),
         enableHtmlRender: options.enableHtmlRender,

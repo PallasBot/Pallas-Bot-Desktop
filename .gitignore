@@ -1,5 +1,6 @@
 node_modules/
 release/
+build-seed/
 *.log
 .DS_Store
 dist-renderer/

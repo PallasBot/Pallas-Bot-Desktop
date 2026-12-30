@@ -834,8 +834,11 @@ function createBackendService(context) {
         };
         api.sendStatus();
       };
+      const pythonDir = state.installLayout?.pythonDir && fs.existsSync(state.installLayout.pythonDir)
+        ? state.installLayout.pythonDir
+        : "";
       const result = target === "bot"
-        ? await updateLocalBot({ backendDir, uvPath, fetchImpl, log: logger, onProgress })
+        ? await updateLocalBot({ backendDir, uvPath, pythonDir, fetchImpl, log: logger, onProgress })
         : await updateLocalWebui({ backendDir, fetchImpl, log: logger, onProgress });
       api.invalidateStatusCache();
       state.componentUpdate = { target, running: false, percent: 100, detail: `${label} 已更新到 ${result.version}`, error: "" };

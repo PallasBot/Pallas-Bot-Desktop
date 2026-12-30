@@ -104,7 +104,9 @@ NSIS 安装器只安装桌面应用。首次打开时，如果默认本机控制
 - **已有 PostgreSQL**：填写已经运行的实例，默认端口 `5432`。
 - **已有 MongoDB**：填写已经运行的实例，默认端口 `27017`。
 
-点击「准备并启动」后，应用才会联网从 GitHub 获取 Pallas-Bot 和 uv，执行 `uv sync --extra perf` 准备 Python 和依赖，随后启动本地后端。SQLite 需要所用的 Pallas-Bot Release 已包含单机 SQLite 支持。应用不会安装 PostgreSQL 或 MongoDB 服务，也不会替用户接入协议端。
+点击「准备并启动」后，应用会优先使用安装版内置的离线种子（`resources/seed/` 中的 Pallas-Bot 部署包（含 WebUI）、`uv` 与独立 Python 3.12，校验失败或缺失时自动回退从 GitHub 下载），再执行 `uv sync --extra perf` 安装项目依赖，随后启动本地后端。SQLite 需要所用的 Pallas-Bot Release 已包含单机 SQLite 支持。应用不会安装 PostgreSQL 或 MongoDB 服务，也不会替用户接入协议端。
+
+本地打包带内置种子的 Windows 安装版可先运行 `npm run prepare:seed`（支持 `--platform`、`--arch`、`--bot-version`、`--out`），再执行 `npm run dist:win:setup`；便携版使用 `npm run dist:win:portable` 保持轻量。可用环境变量 `PALLAS_SEED_DIR` 覆盖默认种子目录。
 
 后端默认位于 `%LOCALAPPDATA%\PallasBot\backend`。首启可选填管理员 QQ，写入新配置的 `[bootstrap].superusers`。默认折叠的「网络与高级选项」可设 PyPI / uv 镜像、HTTP / HTTPS 代理、GitHub 下载加速前缀、后端目录和控制台端口。安装清单及 `settings.json` 会记录后端位置，控制台默认监听 `127.0.0.1:8088`。向导会提示端口冲突，已有健康控制台则直接连接。
 

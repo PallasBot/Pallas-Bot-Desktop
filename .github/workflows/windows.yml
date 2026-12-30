@@ -79,7 +79,14 @@ jobs:
             npm version $tagVer --no-git-tag-version --allow-same-version
           }
       - run: npm ci
-      - run: npm run dist:win -- --x64 --publish never
+      - name: Build portable executable (lightweight, without bundled seed)
+        run: npm run dist:win:portable -- --x64 --publish never
+      - name: Prepare bundled offline seed for Windows Setup
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/prepare-seed.cjs --out build-seed --platform win32 --arch x64
+      - name: Build Windows Setup installer with bundled seed
+        run: npm run dist:win:setup -- --x64 --publish never
       - name: Check artifacts and silent install
         working-directory: release
         run: |
@@ -99,15 +106,23 @@ jobs:
           $dir = "$env:RUNNER_TEMP\Pallas Test"
           $install = Start-Process ".\$setup" -ArgumentList "/S /currentuser /D=$dir" -Wait -PassThru
           if ($install.ExitCode -ne 0 -or !(Test-Path "$dir\resources\desktop-installed") -or !(Test-Path "$dir\Pallas-Bot.exe")) { throw 'Install failed' }
+          $seedManifestPath = "$dir\resources\seed\manifest.json"
+          if (!(Test-Path $seedManifestPath)) { throw 'Missing bundled offline seed manifest in Setup installation' }
+          $seedManifest = Get-Content $seedManifestPath -Raw | ConvertFrom-Json
+          foreach ($key in @('bot', 'uv', 'python')) {
+            $entry = $seedManifest.$key
+            if (!$entry -or !(Test-Path (Join-Path "$dir\resources\seed" $entry.file))) {
+              throw "Missing bundled seed asset: $key"
+            }
+          }
           $marker = "$dir\resources\desktop-installed"
           if ((Get-Content $marker -Raw) -ne "CurrentUser") { throw 'Missing per-user install scope' }
           Set-Content $marker "upgrade probe"
           $upgrade = Start-Process ".\$setup" -ArgumentList "/S /currentuser --updated" -Wait -PassThru
           if ($upgrade.ExitCode -ne 0 -or (Get-Content $marker -Raw) -ne "CurrentUser") { throw 'Silent in-place upgrade failed' }
-      - name: Prepare SQLite backend and open the installed console
-        env:
-          PALLAS_BOT_VERSION: v4.8.3
+      - name: Prepare SQLite backend from bundled seed and open the installed console
         run: |
+          $env:PALLAS_SEED_DIR = "$env:RUNNER_TEMP\Pallas Test\resources\seed"
           node -e "require('./installer/bootstrap.cjs').runInstall({log:console.log}).catch(e=>{console.error(e);process.exitCode=1})"
           if ($LASTEXITCODE) { throw 'Backend setup failed' }
           $app = Start-Process "$env:RUNNER_TEMP\Pallas Test\Pallas-Bot.exe" -ArgumentList '--smoke-test --no-tray' -PassThru

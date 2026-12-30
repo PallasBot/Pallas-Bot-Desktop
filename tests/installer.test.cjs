@@ -1073,3 +1073,138 @@ test("downloadDesktopUpdate enforces SHA-256 verification via digest or SHA256SU
     /不受信任/,
   );
 });
+
+test("prepareSeed builds manifest and runInstall reuses bundled bot, uv, and python without GitHub requests", {
+  skip: !canTar,
+}, async (t) => {
+  const { prepareSeed } = require("../scripts/prepare-seed.cjs");
+  const work = makeTemp(t, "pallas-seed-");
+  const fixtures = path.join(work, "fixtures");
+  const seedOut = path.join(work, "seed");
+  const home = path.join(work, "home");
+  fs.mkdirSync(fixtures, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+
+  const releaseArchive = createReleaseArchive(fixtures, { tag: "v4.9.0" });
+  const uvArchive = createUvArchive(fixtures);
+  const server = await startFixtureServer(t, {
+    releaseArchive,
+    uvArchive,
+    releaseDigest: sha256File(releaseArchive),
+    uvDigest: sha256File(uvArchive),
+    releaseTag: "v4.9.0",
+  });
+
+  const pySrc = path.join(fixtures, "py-src", "cpython-3.12.9-linux-x86_64");
+  fs.mkdirSync(path.join(pySrc, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(pySrc, "bin", "python3"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const pyArchiveFixture = path.join(fixtures, "python-3.12.tar.gz");
+  assert.equal(
+    spawnSync("tar", ["-czf", pyArchiveFixture, "-C", path.join(fixtures, "py-src"), "cpython-3.12.9-linux-x86_64"]).status,
+    0,
+  );
+
+  const prepared = await prepareSeed({
+    outDir: seedOut,
+    platform: "linux",
+    arch: "x64",
+    apiBase: server.base,
+    githubBase: server.base,
+    log: () => {},
+    bundlePythonImpl: async ({ outDir, pythonVersion }) => {
+      const file = `python-${pythonVersion}.tar.gz`;
+      const dest = path.join(outDir, file);
+      fs.copyFileSync(pyArchiveFixture, dest);
+      return { version: pythonVersion, file, sha256: sha256File(dest) };
+    },
+  });
+
+  assert.equal(prepared.manifest.schemaVersion, 1);
+  assert.equal(prepared.manifest.bot.tag, "v4.9.0");
+  assert.equal(prepared.manifest.python.version, "3.12");
+
+  const layout = bootstrap.resolveLayout({ platform: "linux", env: {}, homeDir: home });
+  const logs = [];
+  let seenPythonDir = "";
+  const result = await bootstrap.runInstall({
+    platform: "linux",
+    arch: "x64",
+    env: {},
+    homeDir: home,
+    seedDir: seedOut,
+    fetchImpl: async (url) => {
+      throw new Error(`unexpected network request when seed is present: ${url}`);
+    },
+    log: (line) => logs.push(line),
+    syncProject: async (_uvPath, backendDir, opts) => {
+      seenPythonDir = opts.pythonDir;
+      const env = bootstrap.buildNetworkEnv(opts.network, {}, { pythonDir: opts.pythonDir });
+      assert.equal(env.UV_PYTHON_INSTALL_DIR, layout.pythonDir);
+      fs.mkdirSync(path.join(backendDir, ".venv"), { recursive: true });
+    },
+  });
+
+  assert.equal(result.version, "v4.9.0");
+  assert.equal(seenPythonDir, layout.pythonDir);
+  assert.ok(fs.existsSync(path.join(layout.backendDir, "pyproject.toml")));
+  assert.ok(fs.existsSync(path.join(layout.uvDir, "uv")));
+  assert.ok(fs.existsSync(path.join(layout.pythonDir, "cpython-3.12.9-linux-x86_64", "bin", "python3")));
+  assert.ok(logs.some((line) => line.includes("使用安装包内置 Pallas-Bot")));
+  assert.ok(logs.some((line) => line.includes("使用安装包内置 uv")));
+  assert.ok(logs.some((line) => line.includes("使用安装包内置独立 Python")));
+});
+
+test("corrupted seed falls back to online download and loadSeedManifest rejects traversal or mismatched platform", {
+  skip: !canTar,
+}, async (t) => {
+  const work = makeTemp(t, "pallas-seed-fallback-");
+  const fixtures = path.join(work, "fixtures");
+  const seedDir = path.join(work, "seed");
+  const home = path.join(work, "home");
+  fs.mkdirSync(fixtures, { recursive: true });
+  fs.mkdirSync(seedDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+
+  const releaseArchive = createReleaseArchive(fixtures, { tag: "v9.9.9" });
+  const uvArchive = createUvArchive(fixtures);
+  const server = await startFixtureServer(t, {
+    releaseArchive,
+    uvArchive,
+    releaseDigest: sha256File(releaseArchive),
+    uvDigest: sha256File(uvArchive),
+  });
+
+  // Path traversal and wrong platform are ignored safely
+  fs.writeFileSync(
+    path.join(seedDir, "manifest.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      platform: "win32",
+      arch: "x64",
+      bot: { tag: "v9.9.9", file: "../evil.tar.gz", sha256: "a".repeat(64) },
+    }),
+  );
+  assert.equal(bootstrap.loadSeedManifest(seedDir, { platform: "linux", arch: "x64" }), null);
+
+  // Corrupted bot archive triggers fallback to online release
+  fs.writeFileSync(path.join(seedDir, "pallas-bot-v9.9.9.tar.gz"), "corrupted-bytes");
+  fs.writeFileSync(
+    path.join(seedDir, "manifest.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      platform: "linux",
+      arch: "x64",
+      bot: { tag: "v9.9.9", file: "pallas-bot-v9.9.9.tar.gz", sha256: "0".repeat(64) },
+    }),
+  );
+  const logs = [];
+  const result = await bootstrap.runInstall(
+    installOptions(home, server.base, {
+      seedDir,
+      log: (line) => logs.push(line),
+    }),
+  );
+  assert.equal(result.version, "v9.9.9");
+  assert.ok(logs.some((line) => line.includes("将回退在线下载")));
+  assert.ok(server.requests.length > 0);
+});

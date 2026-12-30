@@ -32,6 +32,7 @@ function resolveLayout({ platform = process.platform, env = process.env, homeDir
       baseDir,
       backendDir: path.join(baseDir, "backend"),
       uvDir: path.join(baseDir, "tools", "uv"),
+      pythonDir: path.join(baseDir, "tools", "python"),
       playwrightDir: path.join(baseDir, "playwright"),
       updatesDir: path.join(baseDir, "updates"),
       manifestPath: path.join(baseDir, "install.json"),
@@ -47,6 +48,7 @@ function resolveLayout({ platform = process.platform, env = process.env, homeDir
       baseDir,
       backendDir: path.join(baseDir, "backend"),
       uvDir: path.join(baseDir, "tools", "uv"),
+      pythonDir: path.join(baseDir, "tools", "python"),
       playwrightDir: path.join(baseDir, "playwright"),
       updatesDir: path.join(baseDir, "updates"),
       manifestPath: path.join(homeDir, ".config", "pallas-bot", "install.json"),
@@ -62,6 +64,7 @@ function resolveLayout({ platform = process.platform, env = process.env, homeDir
     baseDir,
     backendDir: path.join(baseDir, "backend"),
     uvDir: path.join(baseDir, "tools", "uv"),
+    pythonDir: path.join(baseDir, "tools", "python"),
     playwrightDir: path.join(baseDir, "playwright"),
     updatesDir: path.join(baseDir, "updates"),
     manifestPath: path.join(configHome, "pallas-bot", "install.json"),
@@ -151,7 +154,7 @@ function rewriteDownloadUrl(url, githubMirror = "") {
   return `${prefix}${url}`;
 }
 
-function buildNetworkEnv(network = {}, baseEnv = process.env) {
+function buildNetworkEnv(network = {}, baseEnv = process.env, { pythonDir = "" } = {}) {
   const next = { ...baseEnv };
   if (network?.pypiIndex) {
     next.UV_INDEX = network.pypiIndex;
@@ -166,7 +169,61 @@ function buildNetworkEnv(network = {}, baseEnv = process.env) {
     next.http_proxy = network.proxyUrl;
     next.https_proxy = network.proxyUrl;
   }
+  if (pythonDir) {
+    next.UV_PYTHON_INSTALL_DIR = pythonDir;
+  }
   return next;
+}
+
+function normalizeArchName(arch) {
+  if (arch === "amd64") return "x64";
+  if (arch === "aarch64") return "arm64";
+  return String(arch || "");
+}
+
+function resolveSeedAsset(seedDir, entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const file = String(entry.file || "").trim();
+  const sha256 = String(entry.sha256 || "").trim().toLowerCase();
+  if (!file || path.basename(file) !== file || /[\\/]/.test(file) || file === "." || file === "..") {
+    return null;
+  }
+  if (!/^[0-9a-f]{64}$/.test(sha256)) return null;
+  const fullPath = path.join(seedDir, file);
+  try {
+    if (!fs.statSync(fullPath).isFile()) return null;
+  } catch {
+    return null;
+  }
+  return { ...entry, file, sha256, path: fullPath };
+}
+
+function loadSeedManifest(seedDir, { platform = process.platform, arch = process.arch, log = () => {} } = {}) {
+  if (!seedDir) return null;
+  const resolvedDir = path.resolve(String(seedDir));
+  const manifestPath = path.join(resolvedDir, "manifest.json");
+  if (!fs.existsSync(manifestPath)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  } catch (error) {
+    log(`无法解析内置离线种子清单，将回退在线下载：${error.message}`);
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== 1) {
+    log("内置离线种子清单版本不受支持，将回退在线下载");
+    return null;
+  }
+  const targetArch = normalizeArchName(arch);
+  if (parsed.platform !== platform || normalizeArchName(parsed.arch) !== targetArch) {
+    log(`内置离线种子平台不匹配（${parsed.platform}/${parsed.arch} != ${platform}/${targetArch}），将回退在线下载`);
+    return null;
+  }
+  const bot = resolveSeedAsset(resolvedDir, parsed.bot);
+  const uv = resolveSeedAsset(resolvedDir, parsed.uv);
+  const python = resolveSeedAsset(resolvedDir, parsed.python);
+  if (!bot && !uv && !python) return null;
+  return { dir: resolvedDir, bot, uv, python };
 }
 
 function checkCancelled(signal) {
@@ -639,47 +696,12 @@ function findUvBinary(uvDir, platform = process.platform) {
   return findFileByBasename(uvDir, binaryName, 2);
 }
 
-async function ensureUv({
-  layout,
-  platform,
-  arch,
-  network,
-  signal,
-  onProgress,
-  version = "",
-  apiBase,
-  githubBase,
-  fetchImpl,
-  log,
-  runProcess: run = runProcess,
-}) {
-  checkCancelled(signal);
-  const existing = findUvBinary(layout.uvDir, platform);
-  if (existing) {
-    log(`复用已安装的 uv：${existing}`);
-    return existing;
-  }
-  const info = await resolveUvRelease({
-    platform,
-    arch,
-    version,
-    apiBase,
-    githubBase,
-    fetchImpl,
-    log,
-    network,
-    signal,
-  });
-  const { binaryName } = uvAssetFor(platform, arch);
+async function installUvFromArchive({ archivePath, expectedSha256, layout, platform, binaryName, signal, log, run }) {
   const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
   const stagingDir = path.join(layout.baseDir, `.uv-staging-${token}`);
   fs.mkdirSync(stagingDir, { recursive: true });
   try {
-    const archiveName = path.posix.basename(new URL(info.url).pathname) || "uv-archive";
-    const archivePath = path.join(stagingDir, archiveName);
-    log(`正在下载 uv：${info.url}`);
-    await downloadFile(info.url, archivePath, { fetchImpl, log, signal, onProgress });
-    await verifyDigest(archivePath, info.sha256, { log });
+    await verifyDigest(archivePath, expectedSha256, { log });
     const extractDir = path.join(stagingDir, "extract");
     await extractArchive(archivePath, extractDir, {
       platform, runProcess: (cmd, args) => run(cmd, args, { signal }),
@@ -697,8 +719,142 @@ async function ensureUv({
     if (!fs.existsSync(installedPath)) {
       throw new Error(`uv 安装后未找到可执行文件：${installedPath}`);
     }
+    return installedPath;
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+}
+
+async function ensureUv({
+  layout,
+  platform,
+  arch,
+  network,
+  signal,
+  onProgress,
+  version = "",
+  seedUv = null,
+  apiBase,
+  githubBase,
+  fetchImpl,
+  log,
+  runProcess: run = runProcess,
+}) {
+  checkCancelled(signal);
+  const existing = findUvBinary(layout.uvDir, platform);
+  if (existing) {
+    log(`复用已安装的 uv：${existing}`);
+    return existing;
+  }
+  const { binaryName } = uvAssetFor(platform, arch);
+  const canUseSeed = Boolean(seedUv && (!version || (seedUv.version && String(version).trim() === String(seedUv.version).trim())));
+  if (canUseSeed) {
+    try {
+      log(`使用安装包内置 uv：${seedUv.file}`);
+      if (onProgress) onProgress({ percent: 50, detail: `正在解压内置 ${seedUv.file}` });
+      const installedPath = await installUvFromArchive({
+        archivePath: seedUv.path,
+        expectedSha256: seedUv.sha256,
+        layout,
+        platform,
+        binaryName,
+        signal,
+        log,
+        run,
+      });
+      if (onProgress) onProgress({ percent: 100, detail: `已就绪内置 ${seedUv.file}` });
+      log(`已从内置种子安装 uv：${installedPath}`);
+      return installedPath;
+    } catch (error) {
+      if (error?.code === "SETUP_CANCELLED" || signal?.aborted) throw error;
+      log(`内置 uv 解压或校验失败，将回退在线下载：${error?.message || error}`);
+    }
+  }
+  const info = await resolveUvRelease({
+    platform,
+    arch,
+    version,
+    apiBase,
+    githubBase,
+    fetchImpl,
+    log,
+    network,
+    signal,
+  });
+  const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const stagingDir = path.join(layout.baseDir, `.uv-staging-${token}`);
+  fs.mkdirSync(stagingDir, { recursive: true });
+  try {
+    const archiveName = path.posix.basename(new URL(info.url).pathname) || "uv-archive";
+    const archivePath = path.join(stagingDir, archiveName);
+    log(`正在下载 uv：${info.url}`);
+    await downloadFile(info.url, archivePath, { fetchImpl, log, signal, onProgress });
+    const installedPath = await installUvFromArchive({
+      archivePath,
+      expectedSha256: info.sha256,
+      layout,
+      platform,
+      binaryName,
+      signal,
+      log,
+      run,
+    });
     log(`已安装 uv：${installedPath}`);
     return installedPath;
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+}
+
+function hasInstalledPython(pythonDir) {
+  if (!pythonDir || !fs.existsSync(pythonDir)) return false;
+  try {
+    return fs.readdirSync(pythonDir).some((name) => !name.startsWith("."));
+  } catch {
+    return false;
+  }
+}
+
+async function ensureBundledPython({
+  layout,
+  seedPython = null,
+  platform = process.platform,
+  signal,
+  onProgress,
+  log = () => {},
+  runProcess: run = runProcess,
+}) {
+  checkCancelled(signal);
+  const pythonDir = layout.pythonDir || path.join(layout.baseDir, "tools", "python");
+  if (hasInstalledPython(pythonDir)) {
+    log(`复用已安装的独立 Python 目录：${pythonDir}`);
+    return pythonDir;
+  }
+  if (!seedPython) return "";
+  const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const stagingDir = path.join(layout.baseDir, `.python-staging-${token}`);
+  fs.mkdirSync(stagingDir, { recursive: true });
+  try {
+    log(`使用安装包内置独立 Python ${seedPython.version || ""}：${seedPython.file}`);
+    if (onProgress) onProgress({ detail: `正在解压内置 Python ${seedPython.version || ""}` });
+    await verifyDigest(seedPython.path, seedPython.sha256, { log });
+    const extractDir = path.join(stagingDir, "extract");
+    await extractArchive(seedPython.path, extractDir, {
+      platform, runProcess: (cmd, args) => run(cmd, args, { signal }),
+    });
+    checkCancelled(signal);
+    if (!hasInstalledPython(extractDir)) {
+      throw new Error("内置 Python 压缩包内容为空");
+    }
+    findEmptyDirSafe(pythonDir);
+    fs.mkdirSync(path.dirname(pythonDir), { recursive: true });
+    fs.renameSync(extractDir, pythonDir);
+    log(`已解压内置独立 Python 到：${pythonDir}`);
+    return pythonDir;
+  } catch (error) {
+    if (error?.code === "SETUP_CANCELLED" || signal?.aborted) throw error;
+    log(`内置 Python 解压或校验失败，将由 uv 自动在线获取：${error?.message || error}`);
+    return "";
   } finally {
     fs.rmSync(stagingDir, { recursive: true, force: true });
   }
@@ -868,9 +1024,11 @@ function writeManifestFile(manifestPath, { uvPath, backendDir, log }) {
 }
 
 async function syncProjectWithUv(uvPath, backendDir, options = {}) {
-  const { env, log = () => {}, runProcess: run = runProcess, network, signal, onProgress } = options;
+  const { env, log = () => {}, runProcess: run = runProcess, network, pythonDir = "", signal, onProgress } = options;
   checkCancelled(signal);
-  log("正在安装 Python 3.12 与项目依赖（首次安装需要联网，可能需要几分钟）...");
+  log(pythonDir
+    ? "正在使用本地独立 Python 并安装项目依赖（首次安装需要从软件源拉取依赖）..."
+    : "正在安装 Python 3.12 与项目依赖（首次安装需要联网，可能需要几分钟）...");
   let lastReport = 0;
   let pending = "";
   function report() {
@@ -881,7 +1039,7 @@ async function syncProjectWithUv(uvPath, backendDir, options = {}) {
   }
   await run(uvPath, ["sync", "--extra", "perf"], {
     cwd: backendDir,
-    env: buildNetworkEnv(network, env),
+    env: buildNetworkEnv(network, env, { pythonDir }),
     signal,
     log: line => log(scrubSetupLog(line, null, network)),
     streamOutput: true,
@@ -950,6 +1108,44 @@ async function ensureDependencies(uvPath, layout, reusedExisting, options) {
   else fs.rmSync(marker, { force: true });
 }
 
+async function installBackendFromArchive({
+  archivePath,
+  expectedSha256,
+  releaseTag,
+  layout,
+  dbChoice,
+  platform,
+  signal,
+  run,
+  log,
+}) {
+  const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const stagingDir = path.join(path.dirname(layout.backendDir), `.staging-${token}`);
+  fs.mkdirSync(stagingDir, { recursive: true });
+  try {
+    await verifyDigest(archivePath, expectedSha256, { log });
+    const extractDir = path.join(stagingDir, "extract");
+    await extractArchive(archivePath, extractDir, { platform, runProcess: run });
+    const root = findPallasRoot(extractDir);
+    if (!root) {
+      throw new Error("部署包内容缺少 pyproject.toml 与 pallas/ 目录，无法安装");
+    }
+    if (dbChoice.backend === "sqlite" && !fs.existsSync(path.join(root, "config", "pallas.toml")) && !hasSqliteSupport(root)) {
+      throw installFailure("SQLITE_UNSUPPORTED",
+        `Release [${releaseTag}] 尚未包含单机 SQLite 后端（缺少 pallas/core/foundation/db/sqlite_storage.py）；` +
+          "请发布包含该能力的版本，或用 PALLAS_BOT_VERSION 指定已包含的版本",
+      );
+    }
+    if (platform === "win32") await prepareWindowsSecrets(root, run, log);
+    checkCancelled(signal);
+    findEmptyDirSafe(layout.backendDir);
+    fs.renameSync(root, layout.backendDir);
+    log(`已解压部署包到：${layout.backendDir}`);
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+}
+
 async function runInstall(options = {}) {
   const {
     platform = process.platform,
@@ -962,6 +1158,7 @@ async function runInstall(options = {}) {
     version = env.PALLAS_BOT_VERSION || "",
     releaseSha256 = env.PALLAS_BOT_SHA256 || "",
     uvVersion = env.PALLAS_UV_VERSION || "",
+    seedDir = env.PALLAS_SEED_DIR || "",
     enableHtmlRender = true,
     syncProject = syncProjectWithUv,
     detectBrowser = detectRenderBrowser,
@@ -974,6 +1171,7 @@ async function runInstall(options = {}) {
   const consolePort = requestedPort === undefined ? undefined : validateConsolePort(requestedPort);
   const layout = options.layout || resolveLayout({ platform, env, homeDir });
   const log = options.log || createLogger(layout.logFile);
+  const seed = loadSeedManifest(seedDir, { platform, arch, log });
 
   const onStage = options.onStage || (() => {});
   onStage("backend");
@@ -1010,48 +1208,74 @@ async function runInstall(options = {}) {
       }
     }
   } else {
-    const release = await resolvePallasRelease({
-      version,
-      sha256: releaseSha256,
-      network,
-      signal,
-      apiBase,
-      githubBase,
-      fetchImpl,
-      log,
-    });
-    releaseTag = release.tag;
-    log(`准备安装 Pallas-Bot Release [${release.tag}]`);
-    const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-    const stagingDir = path.join(path.dirname(layout.backendDir), `.staging-${token}`);
-    fs.mkdirSync(stagingDir, { recursive: true });
-    try {
-      const archiveName = path.posix.basename(new URL(release.url).pathname) || `pallas-bot-${release.tag}.tar.gz`;
-      const archivePath = path.join(stagingDir, archiveName);
-      log(`正在下载部署包：${release.url}`);
-      await downloadFile(release.url, archivePath, { fetchImpl, log, signal, onProgress });
-      await verifyDigest(archivePath, release.sha256, { log });
-      const extractDir = path.join(stagingDir, "extract");
-      await extractArchive(archivePath, extractDir, { platform, runProcess: run });
-      const root = findPallasRoot(extractDir);
-      if (!root) {
-        throw new Error("部署包内容缺少 pyproject.toml 与 pallas/ 目录，无法安装");
+    const canUseBotSeed = Boolean(
+      seed?.bot &&
+      !releaseSha256 &&
+      (!version || normalizeTag(version) === normalizeTag(seed.bot.tag)),
+    );
+    let installedFromSeed = false;
+    if (canUseBotSeed) {
+      try {
+        releaseTag = String(seed.bot.tag || "");
+        log(`使用安装包内置 Pallas-Bot [${releaseTag}]：${seed.bot.file}（已跳过 GitHub 下载）`);
+        if (onProgress) onProgress({ percent: 50, detail: `正在解压内置 ${seed.bot.file}` });
+        await installBackendFromArchive({
+          archivePath: seed.bot.path,
+          expectedSha256: seed.bot.sha256,
+          releaseTag,
+          layout,
+          dbChoice,
+          platform,
+          signal,
+          run,
+          log,
+        });
+        if (onProgress) onProgress({ percent: 100, detail: `已就绪内置 Pallas-Bot ${releaseTag}` });
+        installedFromSeed = true;
+      } catch (error) {
+        if (error?.code === "SETUP_CANCELLED" || error?.code === "SQLITE_UNSUPPORTED" || signal?.aborted) {
+          throw error;
+        }
+        releaseTag = "";
+        log(`内置 Pallas-Bot 解压或校验失败，将回退在线下载：${error?.message || error}`);
       }
-      if (dbChoice.backend === "sqlite" && !fs.existsSync(path.join(root, "config", "pallas.toml")) && !hasSqliteSupport(root)) {
-        throw installFailure("SQLITE_UNSUPPORTED",
-          `Release [${release.tag}] 尚未包含单机 SQLite 后端（缺少 pallas/core/foundation/db/sqlite_storage.py）；` +
-            "请发布包含该能力的版本，或用 PALLAS_BOT_VERSION 指定已包含的版本",
-        );
-      }
-      if (platform === "win32") await prepareWindowsSecrets(root, run, log);
-      checkCancelled(signal);
-      findEmptyDirSafe(layout.backendDir);
-      fs.renameSync(root, layout.backendDir);
-      log(`已解压部署包到：${layout.backendDir}`);
-    } finally {
-      fs.rmSync(stagingDir, { recursive: true, force: true });
     }
-
+    if (!installedFromSeed) {
+      const release = await resolvePallasRelease({
+        version,
+        sha256: releaseSha256,
+        network,
+        signal,
+        apiBase,
+        githubBase,
+        fetchImpl,
+        log,
+      });
+      releaseTag = release.tag;
+      log(`准备安装 Pallas-Bot Release [${release.tag}]`);
+      const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+      const stagingDir = path.join(path.dirname(layout.backendDir), `.staging-${token}`);
+      fs.mkdirSync(stagingDir, { recursive: true });
+      try {
+        const archiveName = path.posix.basename(new URL(release.url).pathname) || `pallas-bot-${release.tag}.tar.gz`;
+        const archivePath = path.join(stagingDir, archiveName);
+        log(`正在下载部署包：${release.url}`);
+        await downloadFile(release.url, archivePath, { fetchImpl, log, signal, onProgress });
+        await installBackendFromArchive({
+          archivePath,
+          expectedSha256: release.sha256,
+          releaseTag: release.tag,
+          layout,
+          dbChoice,
+          platform,
+          signal,
+          run,
+          log,
+        });
+      } finally {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      }
+    }
   }
 
   onStage("uv");
@@ -1061,6 +1285,7 @@ async function runInstall(options = {}) {
     arch,
     network, signal, onProgress,
     version: uvVersion,
+    seedUv: seed?.uv || null,
     apiBase,
     githubBase,
     fetchImpl,
@@ -1069,8 +1294,17 @@ async function runInstall(options = {}) {
   });
 
   onStage("dependencies");
+  const pythonDir = await ensureBundledPython({
+    layout,
+    seedPython: seed?.python || null,
+    platform,
+    signal,
+    onProgress,
+    log,
+    runProcess: run,
+  });
   await ensureDependencies(uvPath, layout, reusedExisting, {
-    platform, env, log, runProcess: run, network, signal, onProgress, syncProject,
+    platform, env, log, runProcess: run, network, pythonDir, signal, onProgress, syncProject,
   });
 
   let renderBrowser = null;
@@ -1273,6 +1507,7 @@ function copyTreePreservingUserFiles(srcDir, destDir) {
 async function updateLocalBot({
   backendDir,
   uvPath,
+  pythonDir = "",
   platform = process.platform,
   network = {},
   fetchImpl = globalThis.fetch,
@@ -1307,7 +1542,7 @@ async function updateLocalBot({
     fs.rmSync(stagingDir, { recursive: true, force: true });
   }
   if (uvPath) {
-    await syncProject(uvPath, backendDir, { log, runProcess: execute, network, signal, onProgress });
+    await syncProject(uvPath, backendDir, { log, runProcess: execute, network, pythonDir, signal, onProgress });
   }
   return { version: release.tag };
 }
@@ -1446,13 +1681,16 @@ module.exports = {
   syncProjectWithUv,
   createLogger,
   downloadFile,
+  ensureBundledPython,
   ensureUv,
   extractArchive,
   findPallasRoot,
   findUvBinary,
+  hasInstalledPython,
   hasSqliteSupport,
   inspectExistingBackend,
   isPallasBotDir,
+  loadSeedManifest,
   main,
   minimalPallasConfig,
   normalizeDbBackend,
