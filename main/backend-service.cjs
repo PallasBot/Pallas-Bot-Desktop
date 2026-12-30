@@ -145,6 +145,8 @@ function createBackendService(context) {
       cwd: state.config.backendCwd,
       env,
       logFile: path.join(state.logDir, "backend.log"),
+      platform: process.platform,
+      managedDaemon: isManagedDaemon,
       gracefulStop,
       canStart: () => !state.installingDesktop && !state.quitting && !state.shutdownInProgress,
       onStartupOutput: () => {
