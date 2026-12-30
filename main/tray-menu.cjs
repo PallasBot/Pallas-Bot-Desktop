@@ -48,11 +48,12 @@ function createTrayMenu(context) {
 
   function showConsoleOrHome() {
     api.showMainWindow();
+    if (state.restoringWindow) return;
     api.setActiveView(state.consoleReady ? "console" : "home");
   }
 
   function updateTrayMenu() {
-    if (!state.tray) return;
+    if (!state.tray || state.tray.isDestroyed?.()) return;
     const backendStatus = state.backend?.getStatus();
     const managed = Boolean(backendStatus?.managed);
     const targetDir = state.config?.backendCwd || state.installLayout?.backendDir || "";
@@ -84,7 +85,13 @@ function createTrayMenu(context) {
       }] : []),
       {
         label: "重新加载控制台",
-        click: api.reloadConsole,
+        click: () => {
+          if (state.sleepingWindow) {
+            api.showMainWindow();
+            if (state.consoleReady) return api.setActiveView("console");
+          }
+          return api.reloadConsole();
+        },
       },
       {
         label: "停止后端",
@@ -97,6 +104,7 @@ function createTrayMenu(context) {
         label: "重启托管后端",
         enabled: managed && !state.setupTask && (Boolean(backendStatus?.running) || !state.consoleReady),
         click: () => {
+          if (state.sleepingWindow) api.showMainWindow();
           void api.restartBackend();
         },
       },

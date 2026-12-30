@@ -8,13 +8,18 @@ function createWindowView(context) {
   const { state, api, electron, timers, process, rootDir, APP_NAME, TITLEBAR_HEIGHT, LOADING_PAGE, LOADING_URL, LOGO_PATH, consoleSuspendDelayMs } = context;
   const { app, BrowserWindow, WebContentsView, nativeTheme, nativeImage, shell } = electron;
 
+  const pendingPages = new WeakMap();
+
   async function showLoadingPage() {
-    if (!state.mainWindow || state.mainWindow.isDestroyed()) return;
-    const current = state.mainWindow.webContents.getURL();
-    if (current === LOADING_URL) return;
-    await state.mainWindow.loadFile(LOADING_PAGE).catch((error) => {
+    const win = state.mainWindow;
+    if (!win || win.isDestroyed()) return;
+    if (pendingPages.has(win)) return pendingPages.get(win);
+    if (win.webContents.getURL() === LOADING_URL) return;
+    const loading = win.loadFile(LOADING_PAGE).catch((error) => {
       api.log(`failed to load loading page: ${error?.message || error}`);
-    });
+    }).finally(() => pendingPages.delete(win));
+    pendingPages.set(win, loading);
+    return loading;
   }
 
   function readInitialLoginKey() {
@@ -44,6 +49,26 @@ function createWindowView(context) {
   function cancelSuspension() {
     timers.clearTimeout(state.suspendTimer);
     state.suspendTimer = null;
+    timers.clearTimeout(state.sleepTimer);
+    state.sleepTimer = null;
+  }
+
+  function canSuspend() {
+    const win = state.mainWindow;
+    return state.hiddenToTray && win && !win.isDestroyed() && !win.isVisible() &&
+      !state.setupTask && !state.overlayVisible && !state.closePromptOpen &&
+      !state.componentUpdate?.running && !state.desktopUpdateLaunching &&
+      !state.config.smokeTest && !state.quitting && !state.shutdownInProgress && state.consoleReady;
+  }
+
+  function sleepWindow() {
+    state.sleepTimer = null;
+    if (!canSuspend() || !state.tray || state.tray.isDestroyed?.() || state.setup) return;
+    const win = state.mainWindow;
+    cancelSuspension();
+    suspendConsoleView();
+    state.sleepingWindow = { bounds: win.getNormalBounds(), maximized: win.isMaximized() };
+    win.destroy();
   }
 
   function hideToTray() {
@@ -53,11 +78,9 @@ function createWindowView(context) {
     api.slowHealthPolling();
     state.suspendTimer = timers.setTimeout(() => {
       state.suspendTimer = null;
-      if (!state.hiddenToTray || !state.mainWindow || state.mainWindow.isDestroyed() ||
-          state.mainWindow.isVisible() || state.setupTask || state.overlayVisible || state.closePromptOpen ||
-          state.config.smokeTest || state.quitting || state.shutdownInProgress || !state.consoleReady) return;
-      suspendConsoleView();
+      if (canSuspend()) suspendConsoleView();
     }, consoleSuspendDelayMs);
+    state.sleepTimer = timers.setTimeout(sleepWindow, context.windowSleepDelayMs);
   }
 
   function showMainWindow() {
@@ -69,6 +92,7 @@ function createWindowView(context) {
       createWindow();
       return;
     }
+    if (state.restoringWindow) return;
     if (state.mainWindow.isMinimized()) state.mainWindow.restore();
     state.mainWindow.show();
     state.mainWindow.focus();
@@ -160,6 +184,7 @@ function createWindowView(context) {
   function consoleUnavailable() {
     ++state.loadGeneration;
     state.consoleReady = false;
+    state.suspendedConsoleUrl = "";
     state.trayMenuDirty = true;
     if (state.activeView === "console") state.activeView = "home";
     syncConsoleViewBounds();
@@ -217,6 +242,7 @@ function createWindowView(context) {
   function disposeConsoleView() {
     cancelSuspension();
     suspendConsoleView();
+    state.suspendedConsoleUrl = "";
     state.initialLoginKey = null;
     state.announcedInitialKeyPath = "";
     setOverlayVisible(false);
@@ -228,6 +254,8 @@ function createWindowView(context) {
     state.consoleView = null;
     state.loadedConsoleUrl = "";
     if (!view || view.webContents.isDestroyed()) return;
+    const url = view.webContents.getURL();
+    state.suspendedConsoleUrl = isConsoleUrl(url) ? url : "";
     if (state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.contentView.removeChildView(view);
     view.webContents.close();
   }
@@ -238,7 +266,8 @@ function createWindowView(context) {
     const view = ensureConsoleView();
     if (!view) return;
     const generation = state.consoleViewGeneration;
-    const target = state.config.consoleUrl;
+    const target = state.suspendedConsoleUrl || state.config.consoleUrl;
+    state.suspendedConsoleUrl = "";
     try {
       await view.webContents.loadURL(target);
     } catch (error) {
@@ -333,11 +362,34 @@ function createWindowView(context) {
     return { ok: true };
   }
 
+  function bindWindowContents(win) {
+    guardNavigation(win.webContents, url => url === LOADING_URL);
+    win.webContents.on("did-finish-load", () => {
+      if (win !== state.mainWindow) return;
+      setOverlayVisible(false);
+      api.sendStatus();
+      if (state.closePromptOpen) win.webContents.send("desktop:prompt-close");
+    });
+    let maximized = win.isMaximized();
+    for (const name of ["resize", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) {
+      win.on(name, () => {
+        if (win !== state.mainWindow) return;
+        syncConsoleViewBounds();
+        const next = win.isMaximized();
+        if (next === maximized) return;
+        maximized = next;
+        api.sendStatus();
+      });
+    }
+  }
+
   function createWindow() {
+    const sleeping = state.sleepingWindow;
     const icon = nativeImage.createFromPath(LOGO_PATH);
     state.mainWindow = new BrowserWindow({
       width: 1360,
       height: 900,
+      ...sleeping?.bounds,
       minWidth: 960,
       minHeight: 640,
       show: false,
@@ -349,34 +401,32 @@ function createWindowView(context) {
       webPreferences: webPreferences(),
     });
 
-    state.mainWindow.once("ready-to-show", () => {
-      state.mainWindow?.show();
-      if (state.config.openDevTools) state.mainWindow?.webContents.openDevTools({ mode: "detach" });
+    state.sleepingWindow = null;
+    state.restoringWindow = Boolean(sleeping);
+    const win = state.mainWindow;
+    win.once("ready-to-show", () => {
+      if (win !== state.mainWindow) return;
+      state.restoringWindow = false;
+      if (state.hiddenToTray || state.quitting) return;
+      if (sleeping?.maximized) win.maximize();
+      win.show();
+      if (state.config.openDevTools) win.webContents.openDevTools({ mode: "detach" });
     });
-    guardNavigation(state.mainWindow.webContents, url => url === LOADING_URL);
-    state.mainWindow.webContents.on("did-finish-load", () => {
-      setOverlayVisible(false);
-      api.sendStatus();
-      if (state.closePromptOpen) state.mainWindow.webContents.send("desktop:prompt-close");
-    });
-    let maximized = state.mainWindow.isMaximized();
-    for (const name of ["resize", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) {
-      state.mainWindow.on(name, () => {
-        syncConsoleViewBounds();
-        const next = state.mainWindow.isMaximized();
-        if (next === maximized) return;
-        maximized = next;
-        api.sendStatus();
-      });
-    }
-    state.mainWindow.on("close", handleWindowClose);
-    state.mainWindow.on("closed", () => {
+    bindWindowContents(win);
+    win.on("close", handleWindowClose);
+    win.on("closed", () => {
+      if (win !== state.mainWindow) return;
       state.mainWindow = null;
+      state.restoringWindow = false;
+      if (state.sleepingWindow) return;
       disposeConsoleView();
       ++state.loadGeneration;
       state.consoleReady = false;
     });
-    void showLoadingPage().then(() => api.ensureConsole());
+    void showLoadingPage().then(() => {
+      if (win !== state.mainWindow || state.quitting) return;
+      return sleeping ? resumeConsoleView() : api.ensureConsole();
+    });
   }
 
   function applyWindowTheme() {

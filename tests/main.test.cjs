@@ -216,13 +216,16 @@ function shellFixture(t, platform = "win32") {
         removeChildView: view => views.splice(views.indexOf(view), 1),
       };
       this.loadFile = t.mock.fn(async file => {
+        if (this.deferLoad) await this.deferLoad;
         this.webContents.mainFrame.url = require("node:url").pathToFileURL(file).href;
       });
       this.visible = true;
       this.hide = t.mock.fn(() => { this.visible = false; });
       this.minimize = t.mock.fn();
     }
-    isDestroyed() { return false; }
+    isDestroyed() { return Boolean(this.destroyed); }
+    destroy() { this.destroyed = true; this.emit("closed"); }
+    getNormalBounds() { return { x: 80, y: 60, width: 1120, height: 800 }; }
     isMinimized() { return false; }
     isMaximized() { return Boolean(this.maximized); }
     maximize() { this.maximized = true; }
@@ -543,6 +546,147 @@ test("only a hidden idle console can suspend", async t => {
   api.hideToTray();
   api.showMainWindow();
   assert.ok(![...clock.pending].some(task => task.ms === 123));
+});
+
+test("deep tray sleep keeps backend and restores a single window and console", async t => {
+  const { api, state, app, events, win, clock, views, originalEnsure } = shellFixture(t);
+  await originalEnsure();
+  const backend = { isRunning: () => true, stopAndWait: t.mock.fn(async () => true) };
+  state.backend = backend;
+  win.maximize();
+  api.hideToTray();
+  clock.fire(123);
+  clock.fire(300000);
+  assert.ok(win.isDestroyed());
+  assert.equal(state.mainWindow, null);
+  events["window-all-closed"]();
+  assert.equal(app.quit.mock.callCount(), 0);
+  assert.equal(backend.stopAndWait.mock.callCount(), 0);
+  assert.equal(state.consoleReady, true);
+  events["second-instance"]();
+  const restored = state.mainWindow;
+  events.activate();
+  restored.emit("ready-to-show");
+  await settle();
+  assert.equal(state.mainWindow, restored);
+  assert.equal(restored.options.width, 1120);
+  assert.ok(restored.isMaximized());
+  assert.equal(views.length, 1);
+  assert.equal(views[0].webContents.loadURL.mock.callCount(), 1);
+  assert.equal(state.backend, backend);
+});
+
+test("tray restores the last view and defers loading the console route until selected", async t => {
+  const { api, state, views, clock, config, originalEnsure } = shellFixture(t);
+  await originalEnsure();
+  let menu;
+  state.tray.setContextMenu = items => { menu = items; };
+  api.updateTrayMenu();
+  const click = label => menu.find(item => item.label === label).click();
+  const route = config.consoleUrl + "#/plugins";
+  views[0].webContents.mainFrame.url = route;
+  api.setActiveView("logs");
+  api.hideToTray();
+  clock.fire(123);
+  clock.fire(300000);
+  click("显示 Pallas-Bot");
+  const restored = state.mainWindow;
+  const show = t.mock.method(restored, "show");
+  click("显示 Pallas-Bot");
+  assert.equal(show.mock.callCount(), 0);
+  restored.emit("ready-to-show");
+  assert.equal(show.mock.callCount(), 1);
+  await settle();
+  assert.equal(state.activeView, "logs");
+  assert.equal(views.length, 0);
+  api.setActiveView("console");
+  await settle();
+  assert.equal(views[0].webContents.getURL(), route);
+  views[0].webContents.mainFrame.url = "https://example.org/";
+  api.hideToTray();
+  clock.fire(300000);
+  click("桌面设置…");
+  await settle();
+  assert.equal(state.activeView, "settings");
+  assert.equal(views.length, 0);
+  api.hideToTray();
+  clock.fire(300000);
+  click("重新加载控制台");
+  await settle();
+  assert.equal(views.length, 1);
+  assert.equal(views[0].webContents.getURL(), config.consoleUrl);
+});
+
+test("offline tray reload shares the pending shell navigation", async t => {
+  const { api, state, clock, originalEnsure, electron } = shellFixture(t);
+  await originalEnsure();
+  api.hideToTray();
+  clock.fire(300000);
+  api.consoleUnavailable();
+  let menu;
+  state.tray.setContextMenu = items => { menu = items; };
+  api.updateTrayMenu();
+  const pending = Promise.withResolvers();
+  electron.BrowserWindow.prototype.deferLoad = pending.promise;
+  api.ensureConsole = originalEnsure;
+  menu.find(item => item.label === "重新加载控制台").click();
+  assert.equal(state.mainWindow.loadFile.mock.callCount(), 1);
+  pending.resolve();
+  await settle();
+  assert.ok(state.consoleReady);
+});
+
+test("status ignores destroyed windows and trays", async t => {
+  const { api, state, win, clock } = shellFixture(t);
+  await settle();
+  win.destroyed = true;
+  win.isMaximized = () => assert.fail("destroyed window");
+  Object.defineProperty(win, "webContents", { get: () => assert.fail("destroyed contents") });
+  state.tray.setContextMenu = t.mock.fn();
+  api.sendStatus();
+  clock.fire(50);
+  assert.equal(state.tray.setContextMenu.mock.callCount(), 1);
+  state.tray.isDestroyed = () => true;
+  state.trayMenuDirty = true;
+  api.sendStatus();
+  clock.fire(50);
+  assert.equal(state.tray.setContextMenu.mock.callCount(), 1);
+});
+
+test("deep sleep skips busy windows and is cancelled on show", async t => {
+  const { api, state, clock, win, originalEnsure } = shellFixture(t);
+  await originalEnsure();
+  for (const patch of [{ setupTask: {} }, { setup: { phase: "offer" } }, { closePromptOpen: true },
+    { componentUpdate: { running: true } }, { tray: { isDestroyed: () => true } },
+    { overlayVisible: true }, { desktopUpdateLaunching: true }, { tray: null }, { consoleReady: false }]) {
+    const previous = { ...state };
+    Object.assign(state, patch);
+    api.hideToTray();
+    clock.fire(300000);
+    assert.equal(win.isDestroyed(), false);
+    api.showMainWindow();
+    Object.assign(state, previous);
+  }
+  api.hideToTray();
+  api.showMainWindow();
+  assert.ok(![...clock.pending].some(task => task.ms === 300000));
+});
+
+test("sleeping tray updates without a window and explicit quit stops the backend", async t => {
+  const { api, state, clock, events, originalEnsure, app } = shellFixture(t);
+  await originalEnsure();
+  api.hideToTray();
+  clock.fire(300000);
+  clock.fire(50);
+  state.tray.setContextMenu = t.mock.fn();
+  api.consoleUnavailable();
+  clock.fire(50);
+  assert.equal(state.tray.setContextMenu.mock.callCount(), 1);
+  state.backend = { isRunning: () => true, stopAndWait: t.mock.fn(async () => true) };
+  events["before-quit"]({ preventDefault() {} });
+  await settle();
+  assert.equal(state.backend.stopAndWait.mock.callCount(), 1);
+  assert.equal(app.quit.mock.callCount(), 1);
 });
 
 test("offline polling backs off, slows in tray and resets on restore and retry", async t => {

@@ -34,6 +34,7 @@ function createDesktopApp(deps = {}) {
     detect: deps.detect ?? require("./lib/detect.cjs"),
     detectRenderBrowser: deps.detectRenderBrowser ?? require("./lib/render-browser.cjs").detectRenderBrowser,
     spawnInstaller: deps.spawnInstaller ?? null,
+    windowSleepDelayMs: deps.windowSleepDelayMs ?? 300000,
     consoleSuspendDelayMs: deps.consoleSuspendDelayMs ?? 45000,
   };
   Object.assign(api, createStatus(context));
@@ -148,6 +149,7 @@ function createDesktopApp(deps = {}) {
         });
       });
       app.on("window-all-closed", () => {
+        if (state.sleepingWindow && state.tray) return;
         if (process.platform !== "darwin") app.quit();
       });
       app.on("activate", () => {

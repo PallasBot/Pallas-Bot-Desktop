@@ -49,16 +49,21 @@ function createStatus(context) {
     return localStatus().logs;
   }
 
+  function liveWindow() {
+    return state.mainWindow?.isDestroyed() ? null : state.mainWindow;
+  }
+
   function sendStatus() {
-    if (broadcastTimer !== null || state.quitting || !state.mainWindow) return;
+    if (broadcastTimer !== null || state.quitting || (!state.mainWindow && !state.tray)) return;
     broadcastTimer = timers.setTimeout(() => {
       broadcastTimer = null;
-      if (state.quitting || !state.mainWindow || state.mainWindow.isDestroyed()) return;
-      const contents = state.mainWindow.webContents;
-      if (contents.isDestroyed()) return;
+      if (state.quitting) return;
       const status = buildStatus();
-      if (contents.getURL() === LOADING_URL) contents.send("desktop:backend-status", status);
-      if (!state.tray) return;
+      const contents = liveWindow()?.webContents;
+      if (contents && !contents.isDestroyed() && contents.getURL() === LOADING_URL) {
+        contents.send("desktop:backend-status", status);
+      }
+      if (!state.tray || state.tray.isDestroyed?.()) return;
       const fields = JSON.stringify([
         status.backend.managed, status.backend.running, status.backendDir, status.consoleReady,
         status.autoStartBackend, status.closeToTray, status.autoLaunch, status.availableUpdate?.tag,
@@ -119,7 +124,7 @@ function createStatus(context) {
       healthUrl: state.config?.healthUrl ?? "",
       consoleReady: state.consoleReady,
       activeView: state.activeView,
-      windowMaximized: Boolean(state.mainWindow?.isMaximized?.()),
+      windowMaximized: Boolean(liveWindow()?.isMaximized?.()),
       initialLoginKey: state.initialLoginKey,
       closePromptOpen: state.closePromptOpen,
       releaseInfoFetching: state.releaseInfoFetching,
