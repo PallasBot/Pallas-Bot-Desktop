@@ -1,5 +1,22 @@
 # Pallas-Bot Desktop
 
+## [0.3.0](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.0)
+
+### 更新公告
+
+- **安装版内置离线种子**：
+  - Windows 安装版内置 Pallas-Bot `v4.11.0`（含控制台 WebUI `v1.5.0`）、`uv` 与独立 Python 3.12 离线种子，首次部署优先本地解包，缺失或校验失败时自动回退在线下载
+  - 便携版保持轻量，不内置离线种子
+- **桌面端应用内更新与自动更新**：
+  - 支持应用内检测、下载、校验并静默更新桌面端，GitHub API 限流时自动回退 `releases.atom`
+  - 为当前用户安装的 Windows 桌面端支持在「桌面设置」开启自动更新并重启，更新后自动恢复托管 Bot 与托盘状态
+- **托盘深度休眠**：
+  - 收进托盘满 45 秒释放空闲控制台视图，满 5 分钟进一步释放主窗口，唤醒时恢复页签与窗口布局
+  - 安装、更新或弹窗处理期间自动跳过休眠
+- **高清出图浏览器复用与托管稳定性**：
+  - 优先复用内置或系统 Chromium/Edge/Chrome 并固定可执行路径，避免旧 Playwright 缓存 revision 错配
+  - 修复启动过程实时日志展示，停止托管 Bot 时改为优雅关闭
+
 ## [0.2.0](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.2.0)
 
 ### 更新公告
