@@ -124,6 +124,7 @@ function createBackendService(context) {
     }
     const isManagedDaemon =
       process.platform === "win32" &&
+      !state.config.smokeTest &&
       Boolean(state.config.backendCommand) &&
       Boolean(state.config.backendCwd) &&
       Array.isArray(state.config.backendArgs) &&
