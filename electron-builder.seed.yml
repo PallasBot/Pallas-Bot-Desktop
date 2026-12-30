@@ -2,3 +2,5 @@ extends: ./electron-builder.yml
 extraResources:
   - from: build-seed
     to: seed
+nsis:
+  artifactName: Pallas-Bot-Offline-Setup-${version}-${arch}.${ext}

@@ -1,5 +1,19 @@
 # Pallas-Bot Desktop
 
+## [0.3.1](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.1)
+
+### 更新公告
+
+- **Windows 安装包分层**：
+  - 普通安装版不再内置 Bot、`uv` 和 Python 种子，安装包更轻，首次准备后端时联网下载
+  - 新增 `Pallas-Bot-Offline-Setup`，保留完整离线种子，适合无网络环境部署
+  - 便携版继续保持轻量，三个 Windows 产物会在发布页分别标明用途
+
+### Changed
+
+* feat(installer): split online and offline Windows setup artifacts
+* chore(build): keep only zh-CN and en-US Electron locales
+
 ## [0.3.0](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.0)
 
 ### 更新公告

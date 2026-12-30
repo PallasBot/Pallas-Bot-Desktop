@@ -81,20 +81,23 @@ jobs:
       - run: npm ci
       - name: Build portable executable (lightweight, without bundled seed)
         run: npm run dist:win:portable -- --x64 --publish never
+      - name: Build Windows online Setup installer (without bundled seed)
+        run: npm run dist:win:setup -- --x64 --publish never
       - name: Prepare bundled offline seed for Windows Setup
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/prepare-seed.cjs --out build-seed --platform win32 --arch x64
-      - name: Build Windows Setup installer with bundled seed
-        run: npm run dist:win:setup -- --x64 --publish never
+      - name: Build Windows Offline Setup installer with bundled seed
+        run: npm run dist:win:setup:offline -- --x64 --publish never
       - name: Check artifacts and silent install
         working-directory: release
         run: |
           $version = (Get-Content ../package.json -Raw | ConvertFrom-Json).version
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw 'Version mismatch' }
           $setup = "Pallas-Bot-Setup-$version-x64.exe"
+          $offlineSetup = "Pallas-Bot-Offline-Setup-$version-x64.exe"
           $portable = "Pallas-Bot-Portable-$version-x64.exe"
-          Get-FileHash $setup,$portable -Algorithm SHA256 | ForEach-Object {
+          Get-FileHash $setup,$offlineSetup,$portable -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
           } | Set-Content SHA256SUMS.txt -Encoding ascii
           $unsafe = "$env:RUNNER_TEMP\Pallas Unsafe"
@@ -103,8 +106,11 @@ jobs:
           $blocked = Start-Process ".\$setup" -ArgumentList "/S /D=$unsafe" -Wait -PassThru
           if ($blocked.ExitCode -eq 0 -or !(Test-Path "$unsafe\keep.txt")) { throw 'Installer did not reject non-empty directory' }
           Remove-Item -Recurse -Force $unsafe
+          $onlineDir = "$env:RUNNER_TEMP\Pallas Online Test"
+          $onlineInstall = Start-Process ".\$setup" -ArgumentList "/S /currentuser /D=$onlineDir" -Wait -PassThru
+          if ($onlineInstall.ExitCode -ne 0 -or !(Test-Path "$onlineDir\Pallas-Bot.exe") -or (Test-Path "$onlineDir\resources\seed")) { throw 'Online installer check failed' }
           $dir = "$env:RUNNER_TEMP\Pallas Test"
-          $install = Start-Process ".\$setup" -ArgumentList "/S /currentuser /D=$dir" -Wait -PassThru
+          $install = Start-Process ".\$offlineSetup" -ArgumentList "/S /currentuser /D=$dir" -Wait -PassThru
           if ($install.ExitCode -ne 0 -or !(Test-Path "$dir\resources\desktop-installed") -or !(Test-Path "$dir\Pallas-Bot.exe")) { throw 'Install failed' }
           $seedManifestPath = "$dir\resources\seed\manifest.json"
           if (!(Test-Path $seedManifestPath)) { throw 'Missing bundled offline seed manifest in Setup installation' }
@@ -118,7 +124,7 @@ jobs:
           $marker = "$dir\resources\desktop-installed"
           if ((Get-Content $marker -Raw) -ne "CurrentUser") { throw 'Missing per-user install scope' }
           Set-Content $marker "upgrade probe"
-          $upgrade = Start-Process ".\$setup" -ArgumentList "/S /currentuser --updated" -Wait -PassThru
+          $upgrade = Start-Process ".\$offlineSetup" -ArgumentList "/S /currentuser --updated" -Wait -PassThru
           if ($upgrade.ExitCode -ne 0 -or (Get-Content $marker -Raw) -ne "CurrentUser") { throw 'Silent in-place upgrade failed' }
       - name: Prepare SQLite backend from bundled seed and open the installed console
         run: |

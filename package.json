@@ -1,7 +1,7 @@
 {
   "name": "pallas-bot-desktop",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Pallas-Bot 跨平台 Electron 桌面壳",
   "main": "main.cjs",
   "author": "PallasBot",
@@ -15,7 +15,8 @@
     "dist": "npm run build:ui && electron-builder",
     "dist:win": "npm run build:ui && electron-builder --win",
     "dist:win:portable": "npm run build:ui && electron-builder --win portable",
-    "dist:win:setup": "npm run build:ui && electron-builder --win nsis -c electron-builder.seed.yml",
+    "dist:win:setup": "npm run build:ui && electron-builder --win nsis",
+    "dist:win:setup:offline": "npm run build:ui && electron-builder --win nsis -c electron-builder.seed.yml",
     "dist:mac": "npm run build:ui && electron-builder --mac",
     "dist:linux": "npm run build:ui && electron-builder --linux",
     "dev:ui": "vite",
