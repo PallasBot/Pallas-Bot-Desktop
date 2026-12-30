@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Folders,
   Image,
+  MessagesSquare,
   Palette,
   Power,
   RefreshCw,
@@ -338,6 +339,59 @@ function Directories() {
   );
 }
 
+function Community() {
+  const { run } = useDesktop();
+  const groups = [
+    { topic: "开发与部署交流", links: [["牛牛听话!", "https://qm.qq.com/q/yIiAajYwms"]] },
+    {
+      topic: "领养牛牛",
+      links: [
+        ["西海福牛养殖基地", "https://qm.qq.com/q/5GjZ2xHeb6"],
+        ["牛牛工坊", "https://qm.qq.com/cgi-bin/qm/qr?_wv=1027&k=snSe5PkcmHZrD0OA5Wzl2RAnM-qoAMUc&authKey=T%2FQlcyy31oE7YyMDMd7Yys7utl5a9jP84VYgnknra8Knsq3BhEy5TrwiWK7rG8j6&noverify=0&group_code=1043301356"],
+      ],
+    },
+    {
+      topic: "闲聊",
+      links: [
+        ["西海福牛养殖学院", "https://qm.qq.com/q/8P"],
+        ["丽丽玛玛玛?", "https://qm.qq.com/q/Qgc6ir7Jk"],
+      ],
+    },
+  ];
+  return (
+    <section className="card">
+      <h2>
+        <MessagesSquare />
+        问题反馈与 QQ 群
+      </h2>
+      <div className="row">
+        <div>
+          <strong>在 Pallas-Bot 主仓反馈问题</strong>
+          <small>请注明系统版本、桌面端版本和复现步骤。附上日志前，请先删除密钥、密码和账号信息。</small>
+        </div>
+        <Button
+          icon={ArrowUpRight}
+          onClick={() => run(() => host.openExternal("https://github.com/PallasBot/Pallas-Bot/issues/new/choose"))}
+        >
+          反馈问题
+        </Button>
+      </div>
+      {groups.map(({ topic, links }) => (
+        <div className="row" key={topic}>
+          <strong>{topic}</strong>
+          <div className="actions">
+            {links.map(([name, url]) => (
+              <Button key={name} icon={ArrowUpRight} onClick={() => run(() => host.openExternal(url))}>
+                {name}
+              </Button>
+            ))}
+          </div>
+        </div>
+      ))}
+    </section>
+  );
+}
+
 export function SettingsView() {
   const { status, locked, run } = useDesktop();
   const update = status.availableUpdate;
@@ -371,6 +425,7 @@ export function SettingsView() {
       <Updates />
       <RenderBrowserSection />
       <Directories />
+      <Community />
     </div>
   );
 }

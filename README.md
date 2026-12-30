@@ -10,7 +10,7 @@
 [![Windows](https://img.shields.io/badge/Windows-x64-0078D4)](https://github.com/PallasBot/Pallas-Bot-Desktop/releases)
 [![license](https://img.shields.io/badge/license-MIT-FE7D37)](LICENSE)
 
-[下载安装包](https://github.com/PallasBot/Pallas-Bot-Desktop/releases) · [牛牛主仓](https://github.com/PallasBot/Pallas-Bot) · [连接 QQ](https://PallasBot.github.io/Pallas-Bot-Docs/guide/connect-qq) · [反馈问题](https://github.com/PallasBot/Pallas-Bot-Desktop/issues/new)
+[下载安装包](https://github.com/PallasBot/Pallas-Bot-Desktop/releases) · [牛牛主仓](https://github.com/PallasBot/Pallas-Bot) · [连接 QQ](https://PallasBot.github.io/Pallas-Bot-Docs/guide/connect-qq) · [反馈问题](https://github.com/PallasBot/Pallas-Bot/issues/new/choose)
 
 </div>
 
