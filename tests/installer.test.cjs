@@ -28,6 +28,26 @@ function canRun(command, args) {
 const canTar = canRun("tar", ["--version"]);
 const canZip = canRun("zip", ["-v"]) && canRun("unzip", ["-v"]);
 
+test("NSIS install directory guard protects existing Bot and non-empty folders", () => {
+  const script = fs.readFileSync(path.join(__dirname, "..", "installer", "installer.nsh"), "utf8");
+  const guard = script.match(/Function PallasVerifyInstallDir([\s\S]*?)FunctionEnd/);
+  assert.ok(guard, "NSIS must define the install-directory guard");
+  const body = guard[1];
+  for (const marker of [
+    '"$INSTDIR\\pyproject.toml"',
+    '"$INSTDIR\\bot.py"',
+    '"$INSTDIR\\pallas\\*.*"',
+    '"$INSTDIR\\config\\pallas.toml"',
+    '"$INSTDIR\\.git\\*.*"',
+  ]) {
+    assert.ok(body.includes(marker), `guard must reject ${marker}`);
+  }
+  assert.match(body, /FindFirst \$0 \$1 "\$INSTDIR\\\*\.\*"/);
+  assert.match(body, /MessageBox MB_ICONSTOP\|MB_OK "\$\(PallasDirUnsafeText\)"/);
+  assert.match(script, /!macro customInit[\s\S]*?\$\{If\} \$\{Silent\}[\s\S]*?Call PallasVerifyInstallDir/);
+  assert.match(body, /\$INSTDIR\\resources\\desktop-installed/);
+});
+
 function createReleaseArchive(workDir, { tag = "v9.9.9", withProject = true } = {}) {
   const rootName = `pallas-bot-${tag}`;
   const root = path.join(workDir, rootName);
