@@ -79,6 +79,28 @@ function createUvArchive(workDir) {
   return archive;
 }
 
+let sharedArchives;
+let sharedArchivesDir;
+test.after(() => {
+  if (sharedArchivesDir) fs.rmSync(sharedArchivesDir, { recursive: true, force: true });
+});
+
+function standardArchives() {
+  if (!sharedArchives) {
+    // Each test downloads its own copy into an isolated install directory.
+    sharedArchivesDir ??= fs.mkdtempSync(path.join(os.tmpdir(), "pallas-install-archives-"));
+    const releaseArchive = createReleaseArchive(sharedArchivesDir);
+    const uvArchive = createUvArchive(sharedArchivesDir);
+    sharedArchives = {
+      releaseArchive,
+      uvArchive,
+      releaseDigest: sha256File(releaseArchive),
+      uvDigest: sha256File(uvArchive),
+    };
+  }
+  return sharedArchives;
+}
+
 async function startFixtureServer(t, { releaseArchive, uvArchive, releaseDigest, uvDigest, uvWindows = false, releaseApiStatus = 200, releaseTag = "v9.9.9", uvTag = "0.99.0" } = {}) {
   const requests = [];
   let base = "";
@@ -234,13 +256,7 @@ test("fresh install extracts release, installs uv, writes sqlite config and hook
   const work = makeTemp(t, "pallas-install-fresh-");
   const home = path.join(work, "home");
   fs.mkdirSync(home, { recursive: true });
-  const fixtures = path.join(work, "fixtures");
-  fs.mkdirSync(fixtures, { recursive: true });
-  const releaseArchive = createReleaseArchive(fixtures);
-  const uvArchive = createUvArchive(fixtures);
-  const releaseDigest = sha256File(releaseArchive);
-  const uvDigest = sha256File(uvArchive);
-  const server = await startFixtureServer(t, { releaseArchive, uvArchive, releaseDigest, uvDigest });
+  const server = await startFixtureServer(t, standardArchives());
 
   const layout = bootstrap.resolveLayout({ platform: "linux", env: {}, homeDir: home });
   fs.mkdirSync(path.dirname(layout.settingsPath), { recursive: true });
@@ -325,11 +341,8 @@ test("fresh install extracts release, installs uv, writes sqlite config and hook
 
 test("rerunning after an interrupted dependency sync repairs a partial venv", { skip: !canTar }, async (t) => {
   const work = makeTemp(t, "pallas-install-resume-");
-  const fixtures = path.join(work, "fixtures");
   const home = path.join(work, "home");
-  fs.mkdirSync(fixtures, { recursive: true });
-  const releaseArchive = createReleaseArchive(fixtures);
-  const uvArchive = createUvArchive(fixtures);
+  const { releaseArchive, uvArchive } = standardArchives();
   const server = await startFixtureServer(t, { releaseArchive, uvArchive });
   const layout = bootstrap.resolveLayout({ platform: "linux", env: {}, homeDir: home });
   const configPath = path.join(layout.backendDir, "config", "pallas.toml");
@@ -411,17 +424,8 @@ test("simulates Windows bootstrap path, ZIP fallback and uv invocation in Linux"
 test("refuses a non-empty directory that is not a Pallas-Bot backend", { skip: !canTar }, async (t) => {
   const work = makeTemp(t, "pallas-install-conflict-");
   const home = path.join(work, "home");
-  const fixtures = path.join(work, "fixtures");
   fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(fixtures, { recursive: true });
-  const releaseArchive = createReleaseArchive(fixtures);
-  const uvArchive = createUvArchive(fixtures);
-  const server = await startFixtureServer(t, {
-    releaseArchive,
-    uvArchive,
-    releaseDigest: sha256File(releaseArchive),
-    uvDigest: sha256File(uvArchive),
-  });
+  const server = await startFixtureServer(t, standardArchives());
   const layout = bootstrap.resolveLayout({ platform: "linux", env: {}, homeDir: home });
   fs.mkdirSync(layout.backendDir, { recursive: true });
   fs.writeFileSync(path.join(layout.backendDir, "user-file.txt"), "keep me");
@@ -437,16 +441,10 @@ test("refuses a non-empty directory that is not a Pallas-Bot backend", { skip: !
 test("rejects a digest mismatch and removes partial backend files", { skip: !canTar }, async (t) => {
   const work = makeTemp(t, "pallas-install-digest-");
   const home = path.join(work, "home");
-  const fixtures = path.join(work, "fixtures");
   fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(fixtures, { recursive: true });
-  const releaseArchive = createReleaseArchive(fixtures);
-  const uvArchive = createUvArchive(fixtures);
   const server = await startFixtureServer(t, {
-    releaseArchive,
-    uvArchive,
+    ...standardArchives(),
     releaseDigest: "0".repeat(64),
-    uvDigest: sha256File(uvArchive),
   });
   const layout = bootstrap.resolveLayout({ platform: "linux", env: {}, homeDir: home });
 
@@ -568,17 +566,8 @@ test("reads Windows Unicode INI and preserves exact database password", (t) => {
 test("writes PostgreSQL config from installer database selection file", { skip: !canTar }, async (t) => {
   const work = makeTemp(t, "pallas-install-pg-");
   const home = path.join(work, "home");
-  const fixtures = path.join(work, "fixtures");
   fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(fixtures, { recursive: true });
-  const releaseArchive = createReleaseArchive(fixtures);
-  const uvArchive = createUvArchive(fixtures);
-  const server = await startFixtureServer(t, {
-    releaseArchive,
-    uvArchive,
-    releaseDigest: sha256File(releaseArchive),
-    uvDigest: sha256File(uvArchive),
-  });
+  const server = await startFixtureServer(t, standardArchives());
   const iniPath = path.join(work, "db-choice.ini");
   const password = 'p"a\\ss';
   fs.writeFileSync(
@@ -612,17 +601,8 @@ test("writes PostgreSQL config from installer database selection file", { skip: 
 test("writes MongoDB config from database environment variables", { skip: !canTar }, async (t) => {
   const work = makeTemp(t, "pallas-install-mongo-");
   const home = path.join(work, "home");
-  const fixtures = path.join(work, "fixtures");
   fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(fixtures, { recursive: true });
-  const releaseArchive = createReleaseArchive(fixtures);
-  const uvArchive = createUvArchive(fixtures);
-  const server = await startFixtureServer(t, {
-    releaseArchive,
-    uvArchive,
-    releaseDigest: sha256File(releaseArchive),
-    uvDigest: sha256File(uvArchive),
-  });
+  const server = await startFixtureServer(t, standardArchives());
 
   const result = await bootstrap.runInstall(
     installOptions(home, server.base, {
@@ -646,17 +626,8 @@ test("writes MongoDB config from database environment variables", { skip: !canTa
 test("backs up unreadable settings.json and writes a fresh configuration", { skip: !canTar }, async (t) => {
   const work = makeTemp(t, "pallas-install-settings-");
   const home = path.join(work, "home");
-  const fixtures = path.join(work, "fixtures");
   fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(fixtures, { recursive: true });
-  const releaseArchive = createReleaseArchive(fixtures);
-  const uvArchive = createUvArchive(fixtures);
-  const server = await startFixtureServer(t, {
-    releaseArchive,
-    uvArchive,
-    releaseDigest: sha256File(releaseArchive),
-    uvDigest: sha256File(uvArchive),
-  });
+  const server = await startFixtureServer(t, standardArchives());
   const layout = bootstrap.resolveLayout({ platform: "linux", env: {}, homeDir: home });
   fs.mkdirSync(path.dirname(layout.settingsPath), { recursive: true });
   fs.writeFileSync(layout.settingsPath, "{not-json");
@@ -676,16 +647,9 @@ test("backs up unreadable settings.json and writes a fresh configuration", { ski
 test("falls back to latest release redirect and direct download when GitHub API fails", { skip: !canTar }, async (t) => {
   const work = makeTemp(t, "pallas-install-fallback-");
   const home = path.join(work, "home");
-  const fixtures = path.join(work, "fixtures");
   fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(fixtures, { recursive: true });
-  const releaseArchive = createReleaseArchive(fixtures);
-  const uvArchive = createUvArchive(fixtures);
   const server = await startFixtureServer(t, {
-    releaseArchive,
-    uvArchive,
-    releaseDigest: sha256File(releaseArchive),
-    uvDigest: sha256File(uvArchive),
+    ...standardArchives(),
     releaseApiStatus: 403,
   });
   const logs = [];
@@ -756,7 +720,8 @@ test("cancelling downloads removes staged files and cancelling processes waits f
 
 test("custom install retries cancelled sync, writes port and admins, preserves config on reuse", { skip: !canTar }, async t => {
   const home = makeTemp(t, "custom-");
-  const server = await startFixtureServer(t, { releaseArchive: createReleaseArchive(home), uvArchive: createUvArchive(home) });
+  const { releaseArchive, uvArchive } = standardArchives();
+  const server = await startFixtureServer(t, { releaseArchive, uvArchive });
   const layout = bootstrap.resolveLayout({ platform: "linux", homeDir: home, env: {} });
   layout.backendDir = path.join(home, "custom");
   const options = installOptions(home, server.base, { layout, consolePort: 9090,
@@ -907,15 +872,7 @@ test("updateLocalBot refuses git repos and preserves user config/data on release
 });
 
 test("runInstall handles browser reuse, independent Chromium install, fallback, and opt-out", { skip: !canTar }, async (t) => {
-  const work = makeTemp(t, "install-render-");
-  const releaseArchive = createReleaseArchive(work);
-  const uvArchive = createUvArchive(work);
-  const fixture = await startFixtureServer(t, {
-    releaseArchive,
-    uvArchive,
-    releaseDigest: sha256File(releaseArchive),
-    uvDigest: sha256File(uvArchive),
-  });
+  const fixture = await startFixtureServer(t, standardArchives());
   const { readTomlEnv } = require("../lib/render-browser.cjs");
 
   // 1. Reuses system Edge with zero download
@@ -1178,21 +1135,12 @@ test("corrupted seed falls back to online download and loadSeedManifest rejects 
   skip: !canTar,
 }, async (t) => {
   const work = makeTemp(t, "pallas-seed-fallback-");
-  const fixtures = path.join(work, "fixtures");
   const seedDir = path.join(work, "seed");
   const home = path.join(work, "home");
-  fs.mkdirSync(fixtures, { recursive: true });
   fs.mkdirSync(seedDir, { recursive: true });
   fs.mkdirSync(home, { recursive: true });
 
-  const releaseArchive = createReleaseArchive(fixtures, { tag: "v9.9.9" });
-  const uvArchive = createUvArchive(fixtures);
-  const server = await startFixtureServer(t, {
-    releaseArchive,
-    uvArchive,
-    releaseDigest: sha256File(releaseArchive),
-    uvDigest: sha256File(uvArchive),
-  });
+  const server = await startFixtureServer(t, standardArchives());
 
   // Path traversal and wrong platform are ignored safely
   fs.writeFileSync(
