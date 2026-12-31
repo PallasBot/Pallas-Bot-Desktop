@@ -79,16 +79,14 @@ jobs:
             npm version $tagVer --no-git-tag-version --allow-same-version
           }
       - run: npm ci
-      - name: Build portable executable (lightweight, without bundled seed)
-        run: npm run dist:win:portable -- --x64 --publish never
-      - name: Build Windows online Setup installer (without bundled seed)
-        run: npm run dist:win:setup -- --x64 --publish never
+      - name: Build Windows portable and online Setup (without bundled seed)
+        run: npm run dist:win -- --x64 --publish never
       - name: Prepare bundled offline seed for Windows Setup
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/prepare-seed.cjs --out build-seed --platform win32 --arch x64
       - name: Build Windows Offline Setup installer with bundled seed
-        run: npm run dist:win:setup:offline -- --x64 --publish never
+        run: npm exec --no -- electron-builder --win nsis -c electron-builder.seed.yml --x64 --publish never
       - name: Check artifacts and silent install
         working-directory: release
         run: |
