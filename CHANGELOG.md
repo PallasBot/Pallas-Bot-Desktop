@@ -1,5 +1,15 @@
 # Pallas-Bot Desktop
 
+## [0.3.2](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.2)
+
+### 更新公告
+
+- **日志查看**
+  - 查看桌面端和安装日志时直接读取对应文件，减少后台轮询对磁盘的访问
+  - 查看 Bot 运行日志时仍会自动查找最新日志文件
+- **安装验证**
+  - 增加 Windows 安装目录保护的离线回归测试
+
 ## [0.3.1](https://github.com/PallasBot/Pallas-Bot-Desktop/releases/tag/v0.3.1)
 
 ### 更新公告
