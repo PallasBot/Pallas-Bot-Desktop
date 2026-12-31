@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const { trustedSetupSender } = require("../lib/first-run.cjs");
 const { normalizeConsoleUrl, updateSettingsFile } = require("../lib/config.cjs");
-const { resolveLogSources, readLogChunk } = require("../lib/logs.cjs");
+const { desktopLogPaths, resolveLogSources, readLogChunk } = require("../lib/logs.cjs");
 
 function createIpc(context) {
   const { state, api, electron, LOADING_URL, checkSetupPort } = context;
@@ -70,13 +70,17 @@ function createIpc(context) {
       if (typeof sourceId !== "string") {
         return { exists: false, reset: true, offset: 0, size: 0, lines: [], truncated: false };
       }
-      const source = resolveLogSources({
+      const desktopLogs = {
         logDir: state.logDir,
         installLogFile: state.installLayout?.logFile,
-        backendLogsDir: api.backendLogsDir(),
-      }).find(item => item.id === sourceId);
-      if (!source) return { exists: false, reset: true, offset: 0, size: 0, lines: [], truncated: false };
-      return readLogChunk(source.filePath, { offset: params?.offset ?? null });
+      };
+      const paths = desktopLogPaths(desktopLogs);
+      let filePath = Object.hasOwn(paths, sourceId) ? paths[sourceId] : "";
+      if (sourceId === "bot-runtime") {
+        filePath = resolveLogSources({ ...desktopLogs, backendLogsDir: api.backendLogsDir() })
+          .find(item => item.id === sourceId)?.filePath;
+      }
+      return readLogChunk(filePath, { offset: params?.offset ?? null });
     });
     ipcMain.handle("desktop:setup-local", api.startFirstRun);
     ipcMain.handle("desktop:reset-to-setup", api.resetToSetup);
