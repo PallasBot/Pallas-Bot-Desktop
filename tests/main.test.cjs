@@ -1155,3 +1155,30 @@ test("configureRenderBrowser reuses detected browser and switches to pillow", as
   assert.equal(envAfterPillow.PALLAS_HELP_RENDERER, "pillow");
   assert.equal(envAfterPillow.RENDER_PLAYWRIGHT__EXECUTABLE_PATH, undefined);
 });
+
+test("buildBackendProcessEnv propagates bundled uv PATH and managed Python directory", t => {
+  const { api, root, state, context } = desktop(t, { PATH: "/usr/bin" });
+  const toolsDir = path.join(root, "tools");
+  const uvDir = path.join(toolsDir, "uv");
+  const pythonDir = path.join(toolsDir, "python");
+  const uvExe = path.join(uvDir, "uv.exe");
+  fs.mkdirSync(uvDir, { recursive: true });
+  fs.mkdirSync(pythonDir, { recursive: true });
+
+  state.installLayout = { baseDir: root, backendDir: path.join(root, "backend"), uvDir, pythonDir };
+  const emptyPythonEnv = api.buildBackendProcessEnv(uvExe);
+  assert.equal(emptyPythonEnv.PATH, `${uvDir}${path.delimiter}/usr/bin`);
+  assert.equal(emptyPythonEnv.UV_PYTHON_INSTALL_DIR, undefined);
+
+  fs.mkdirSync(path.join(pythonDir, "cpython-3.12.9-windows-x86_64"), { recursive: true });
+  const managedEnv = api.buildBackendProcessEnv(uvExe);
+  assert.equal(managedEnv.UV_PYTHON_INSTALL_DIR, pythonDir);
+
+  state.installLayout = null;
+  const siblingEnv = api.buildBackendProcessEnv(uvExe);
+  assert.equal(siblingEnv.UV_PYTHON_INSTALL_DIR, pythonDir);
+
+  context.process.env.UV_PYTHON_INSTALL_DIR = "/custom/python";
+  const explicitEnv = api.buildBackendProcessEnv(uvExe);
+  assert.equal(explicitEnv.UV_PYTHON_INSTALL_DIR, undefined);
+});

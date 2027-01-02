@@ -10,6 +10,7 @@ const {
   createLogger,
   downloadDesktopUpdate,
   findUvBinary,
+  hasInstalledPython,
   pathKey,
   runProcess,
   updateLocalBot,
@@ -95,6 +96,28 @@ function createBackendService(context) {
     });
   }
 
+  function resolveManagedPythonDir(command = state.config?.backendCommand) {
+    const candidates = [];
+    if (state.installLayout?.pythonDir) candidates.push(state.installLayout.pythonDir);
+    if (command && path.isAbsolute(command) && /^uv(?:\.exe)?$/i.test(path.basename(command))) {
+      candidates.push(path.resolve(path.dirname(command), "..", "python"));
+    }
+    return candidates.find((dir) => hasInstalledPython(dir)) || "";
+  }
+
+  function buildBackendProcessEnv(command = state.config?.backendCommand) {
+    const env = { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
+    // The daemon and WebUI media/plugin tasks invoke uv by name and can reuse bundled Python.
+    if (command && path.isAbsolute(command) && /^uv(?:\.exe)?$/i.test(path.basename(command))) {
+      env.PATH = [path.dirname(command), process.env.PATH].filter(Boolean).join(path.delimiter);
+    }
+    if (!process.env.UV_PYTHON_INSTALL_DIR) {
+      const pythonDir = resolveManagedPythonDir(command);
+      if (pythonDir) env.UV_PYTHON_INSTALL_DIR = pythonDir;
+    }
+    return env;
+  }
+
   async function stopConfiguredLocalBackend() {
     if (state.backend?.isRunning()) {
       return state.backend.stopAndWait(3000, 1500);
@@ -103,10 +126,7 @@ function createBackendService(context) {
     if (!state.consoleReady && !hasLocalBackendPidFiles()) return true;
     await terminateOrphanDaemonOnWindows(state.config.backendCwd);
     const cmd = state.config.backendCommand || (state.installLayout?.uvDir ? findUvBinary(state.installLayout.uvDir) : "") || "uv";
-    const env = { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
-    if (path.isAbsolute(cmd) && /^uv(?:\.exe)?$/i.test(path.basename(cmd))) {
-      env.PATH = [path.dirname(cmd), process.env.PATH].filter(Boolean).join(path.delimiter);
-    }
+    const env = { ...process.env, ...buildBackendProcessEnv(cmd) };
     api.log(`stopping local backend in ${state.config.backendCwd} via ${cmd} run pallas stop`);
     await new Promise((resolve) => {
       execFile(cmd, ["run", "pallas", "stop"], { cwd: state.config.backendCwd, env, windowsHide: true, timeout: 8000 }, () => resolve());
@@ -117,11 +137,7 @@ function createBackendService(context) {
 
   function setupBackendManager() {
     if (state.startup?.mode === "managed" && state.startup.phase !== "starting") state.startup = null;
-    const env = { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
-    // The daemon starts its own workers by invoking uv by name.
-    if (path.isAbsolute(state.config.backendCommand) && /^uv(?:\.exe)?$/i.test(path.basename(state.config.backendCommand))) {
-      env.PATH = [path.dirname(state.config.backendCommand), process.env.PATH].filter(Boolean).join(path.delimiter);
-    }
+    const env = buildBackendProcessEnv(state.config.backendCommand);
     const isManagedDaemon =
       process.platform === "win32" &&
       !state.config.smokeTest &&
@@ -837,9 +853,7 @@ function createBackendService(context) {
         };
         api.sendStatus();
       };
-      const pythonDir = state.installLayout?.pythonDir && fs.existsSync(state.installLayout.pythonDir)
-        ? state.installLayout.pythonDir
-        : "";
+      const pythonDir = resolveManagedPythonDir(uvPath);
       const result = target === "bot"
         ? await updateLocalBot({ backendDir, uvPath, pythonDir, fetchImpl, log: logger, onProgress })
         : await updateLocalWebui({ backendDir, fetchImpl, log: logger, onProgress });
@@ -865,6 +879,7 @@ function createBackendService(context) {
     hasLocalBackendPidFiles,
     isLocalConsoleUrl,
     stopConfiguredLocalBackend,
+    buildBackendProcessEnv,
     setupBackendManager,
     resolveDetectedBackend,
     checkHealth,
